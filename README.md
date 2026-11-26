@@ -1,6 +1,6 @@
-# Парсер закупок и контрактов
+# EIS Procurement & Reporting Parser
 
-Проект автоматизирует формирование готовых Excel-файлов по закупкам и контрактам на основе ЕИС и Word-документов по схеме **`input/` → `output/`**.
+First version of an automated reporting script that extracts procurement and contract data from the Unified Information System (EIS) and text/Word documents, and populates Excel reports based on the extracted data (`input/` → `output/`).
 
 ## Установка
 
