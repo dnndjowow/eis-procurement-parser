@@ -4,6 +4,7 @@ from typing import Dict, Tuple
 
 from settings import FILES_DIR
 
+from .common import is_protocol_filename
 from .contract import parse_contract
 from .protocol import parse_protocol
 
@@ -34,7 +35,7 @@ def find_files(files_dir: str = DEFAULT_FILES_DIR) -> Tuple[str, str]:
     contract_file = None
 
     for file in files:
-        if 'ППИОП' in file or 'протокол' in file.lower():
+        if is_protocol_filename(file):
             protocol_file = file
         elif 'Проект' in file or '-0001' in file:
             contract_file = file

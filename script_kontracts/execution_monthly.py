@@ -25,6 +25,7 @@ PUBLIC_SOURCE_FIELDS = {
 }
 
 SMALL_EIS_PRICE_DIFF_RATIO = 0.01
+EXECUTION_FONT_SIZE = 11
 
 
 @dataclass
@@ -121,6 +122,7 @@ def apply_eis_price_to_execution_rows(rows, execution_contract_price, unit_price
     word_price = get_number_value(data, "Цена контракта")
     if (
         current_quantity is not None
+        and current_quantity > 0
         and word_price is not None
         and word_price > 0
         and abs(eis_price - word_price) / word_price < SMALL_EIS_PRICE_DIFF_RATIO
@@ -131,7 +133,7 @@ def apply_eis_price_to_execution_rows(rows, execution_contract_price, unit_price
         rows[0]["Сумма ГК/этапа к оплате, руб."] = normalize_number_for_excel(round(execution_contract_price, 2))
         return
 
-    if unit_price is None:
+    if unit_price is None or unit_price <= 0:
         return
 
     quantity = execution_contract_price / unit_price
@@ -302,6 +304,28 @@ def find_first_empty_execution_row(sheet, columns, reserved_rows=None, start_row
     return next_row
 
 
+def apply_execution_font_size(cell):
+    if cell.font:
+        font = copy.copy(cell.font)
+        font.size = EXECUTION_FONT_SIZE
+        cell.font = font
+
+
+def normalize_execution_write_value(field, value):
+    if is_date_execution_field(field):
+        parsed_date = get_date_value({field: value}, field)
+        if parsed_date is not None:
+            return parsed_date
+        return value
+
+    if field in ("Кол-во товара", "Цена за ед. товара, руб."):
+        numeric_value = get_number_value({field: value}, field)
+        if numeric_value is not None:
+            return normalize_number_for_excel(numeric_value)
+
+    return value
+
+
 def ensure_row_style(sheet, row):
     if row <= sheet.max_row:
         return
@@ -316,6 +340,7 @@ def ensure_row_style(sheet, row):
             target_cell.number_format = source_cell.number_format
         if source_cell.alignment:
             target_cell.alignment = copy.copy(source_cell.alignment)
+        apply_execution_font_size(target_cell)
 
 
 def is_date_execution_field(field):
@@ -329,13 +354,22 @@ def is_money_execution_field(field):
 def write_execution_cell(sheet, values_sheet, row, column, field, value, changes, apply_changes):
     cell = sheet[f"{column}{row}"]
     old_value = get_compare_cell_value(cell, values_sheet)
+    write_value = normalize_execution_write_value(field, value)
 
-    if values_are_equal(old_value, value, field):
+    if isinstance(write_value, str) and write_value.startswith("="):
+        if cell.value == write_value:
+            if apply_changes:
+                apply_execution_font_size(cell)
+            return False
+    elif values_are_equal(old_value, write_value, field):
+        if apply_changes:
+            apply_execution_font_size(cell)
         return False
 
-    changes.append(CellChange(sheet.title, cell.coordinate, field, old_value, value))
+    changes.append(CellChange(sheet.title, cell.coordinate, field, old_value, write_value))
     if apply_changes:
-        cell.value = value
+        cell.value = write_value
+        apply_execution_font_size(cell)
         if is_date_execution_field(field):
             cell.number_format = DATE_CELL_FORMAT
         elif is_money_execution_field(field):
@@ -391,7 +425,13 @@ def write_execution_by_month(
         for field, value in row_data.items():
             if field.startswith("_"):
                 continue
-            if field not in columns or value in (None, ""):
+            if field not in columns:
+                continue
+            if field == "Сумма ГК/этапа к оплате, руб.":
+                qty_col = columns.get("Кол-во товара", "G")
+                price_col = columns.get("Цена за ед. товара, руб.", "H")
+                value = f"={qty_col}{target_row}*{price_col}{target_row}"
+            elif value in (None, ""):
                 continue
 
             changed = write_execution_cell(

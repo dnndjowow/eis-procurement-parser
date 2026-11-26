@@ -2,11 +2,14 @@ from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-EXCEL_DIR = BASE_DIR / "files_excel"
+INPUT_DIR = BASE_DIR / "input"
+OUTPUT_DIR = BASE_DIR / "output"
+TEMPLATES_DIR = BASE_DIR / "templates"
 
-EXCEL_PATH = EXCEL_DIR / "for_zakupki.xlsx"
-ZAKUPKI_FILES_DIR = BASE_DIR / "files_zakupki"
-REPORTS_DIR = BASE_DIR / "reports"
+ZAKUPKI_TEMPLATE_PATH = TEMPLATES_DIR / "zakupki_template.xlsx"
+EXCEL_PATH = ZAKUPKI_TEMPLATE_PATH
+ZAKUPKI_FILES_DIR = INPUT_DIR
+REPORTS_DIR = OUTPUT_DIR
 EIS_CA_BUNDLE = BASE_DIR / "certs" / "eis_cacert.pem"
 TARGET_YEAR = 2026
 

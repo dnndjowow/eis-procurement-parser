@@ -1,6 +1,12 @@
 import re
 
-from config import field_mappings_public, optional_field_keys
+try:
+    from .config import field_mappings_public, optional_field_keys
+except ImportError:
+    try:
+        from script_kontracts.config import field_mappings_public, optional_field_keys
+    except ImportError:
+        from config import field_mappings_public, optional_field_keys
 from docx_parser.common import normalize_text
 from document_search import append_unique
 from excel_tools import get_date_value, get_number_value
@@ -230,7 +236,11 @@ def check_contract_price_eis_difference(data):
 def check_country_origin(data):
     warnings = []
 
-    country = normalize_text(data.get("Страна происхождения Товара", ""))
+    country = normalize_text(
+        data.get("Страна происхождения Товара")
+        or data.get("Производство готовой лекарственной формы")
+        or ""
+    )
     country_lower = country.lower()
     if country and any(marker in country_lower for marker in COUNTRY_SUSPICIOUS_MARKERS):
         warnings.append(f'страна происхождения выглядит подозрительно: {country}')

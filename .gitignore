@@ -37,16 +37,11 @@ Thumbs.db
 ~$*
 
 # Local working data: preserve directories in clones, keep their contents local
-/files_excel/*
-!/files_excel/.gitkeep
-/files_kontract/*
-!/files_kontract/.gitkeep
-/files_zakupki/*
-!/files_zakupki/.gitkeep
-/files_fas/*
-!/files_fas/.gitkeep
+/input/*
+!/input/.gitkeep
+/output/*
+!/output/.gitkeep
 /reports/*
-!/reports/.gitkeep
 /test_ai_contracts/*
 !/test_ai_contracts/.gitkeep
 /tests/gold/*
@@ -56,6 +51,7 @@ Thumbs.db
 *.docx
 *.doc
 *.xlsx
+!/templates/*.xlsx
 *.xls
 *.xlsm
 *.csv

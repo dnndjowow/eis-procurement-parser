@@ -3,13 +3,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from openpyxl import load_workbook
+from openpyxl.formula.translate import Translator
 from openpyxl.styles import PatternFill
-from openpyxl.utils import column_index_from_string
+from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.worksheet.filters import AutoFilter
 
 from excel_tools import (
     ensure_excel_is_closed,
     extract_notice_number,
+    save_workbook_atomically,
 )
 from excel_layout import (
     PUBLICATION_SHEET_NAME,
@@ -18,6 +20,7 @@ from excel_layout import (
 )
 from settings import (
     EXCEL_PATH,
+    INPUT_DIR,
     MAIN_PUBLICATION_EXCEL_PATH,
     PUBLICATION_SYNC_LAST_COLUMN,
 )
@@ -40,6 +43,146 @@ class PublicationFilterResult:
     errors: list[str] = field(default_factory=list)
     notice_count: int = 0
     filled_rows: int = 0
+
+
+def find_input_excel_file(input_dir=INPUT_DIR):
+    input_dir = Path(input_dir)
+    if not input_dir.exists():
+        raise FileNotFoundError(f"не найдена папка входных файлов: {input_dir}")
+
+    excel_files = sorted(
+        path
+        for path in input_dir.glob("*.xlsx")
+        if not path.name.startswith("~$") and not path.name.startswith("._")
+    )
+    if not excel_files:
+        raise FileNotFoundError(
+            f"в папке {input_dir.name}/ не найден Excel-файл публикации (.xlsx)"
+        )
+    if len(excel_files) > 1:
+        names = ", ".join(path.name for path in excel_files)
+        raise ValueError(
+            f"в папке {input_dir.name}/ найдено несколько Excel-файлов ({names}); "
+            "оставь один файл публикации"
+        )
+
+    return excel_files[0]
+
+
+def translate_row_formula(formula, column_letter, source_row, target_row):
+    if not isinstance(formula, str) or not formula.startswith("=") or source_row == target_row:
+        return formula
+
+    try:
+        return Translator(
+            formula,
+            origin=f"{column_letter}{source_row}",
+        ).translate_formula(f"{column_letter}{target_row}")
+    except Exception:
+        return formula
+
+
+def copy_cell_attributes(source_cell, target_cell):
+    if source_cell.number_format:
+        target_cell.number_format = source_cell.number_format
+    if source_cell.font:
+        target_cell.font = copy.copy(source_cell.font)
+    if source_cell.fill:
+        target_cell.fill = copy.copy(source_cell.fill)
+    if source_cell.border:
+        target_cell.border = copy.copy(source_cell.border)
+    if source_cell.alignment:
+        target_cell.alignment = copy.copy(source_cell.alignment)
+    if source_cell.protection:
+        target_cell.protection = copy.copy(source_cell.protection)
+    target_cell.hyperlink = copy.copy(source_cell.hyperlink)
+    target_cell.comment = copy.copy(source_cell.comment)
+
+
+def find_last_header_column(sheet, header_row=HEADER_ROW):
+    last_col = 1
+    for col_index in range(1, sheet.max_column + 1):
+        if sheet.cell(header_row, col_index).value not in (None, ""):
+            last_col = col_index
+    return last_col
+
+
+def find_children_adult_total_columns(sheet, header_row=HEADER_ROW):
+    bold_columns = set()
+    for col_index in range(1, sheet.max_column + 1):
+        header = " ".join(str(sheet.cell(header_row, col_index).value or "").replace("\n", " ").split()).lower()
+        if "итого" in header and ("дети" in header or "взросл" in header):
+            bold_columns.add(col_index)
+    return bold_columns
+
+
+def copy_selected_rows_sheet(
+    source_sheet,
+    target_workbook,
+    target_sheet_name,
+    row_numbers,
+    target_index=None,
+    last_column=None,
+    highlight_rows=False,
+):
+    if target_sheet_name in target_workbook.sheetnames:
+        if target_index is None:
+            target_index = target_workbook.sheetnames.index(target_sheet_name)
+        del target_workbook[target_sheet_name]
+    elif target_index is None:
+        target_index = len(target_workbook.sheetnames)
+
+    target_sheet = target_workbook.create_sheet(target_sheet_name, target_index)
+    target_sheet.sheet_state = source_sheet.sheet_state
+    copy_sheet_properties(source_sheet, target_sheet)
+    clear_sheet_freeze_panes(target_sheet)
+
+    for key, source_dimension in source_sheet.column_dimensions.items():
+        target_dimension = target_sheet.column_dimensions[key]
+        copy_dimension_attrs(
+            source_dimension,
+            target_dimension,
+            ("width", "hidden", "outlineLevel", "collapsed", "bestFit"),
+        )
+
+    selected_rows = [HEADER_ROW] + sorted({int(row) for row in row_numbers if int(row) > HEADER_ROW})
+    max_col = source_sheet.max_column
+    last_table_col = find_last_header_column(source_sheet, HEADER_ROW)
+    bold_total_columns = find_children_adult_total_columns(source_sheet, HEADER_ROW)
+
+    for target_row, source_row in enumerate(selected_rows, start=1):
+        if source_row in source_sheet.row_dimensions:
+            copy_dimension_attrs(
+                source_sheet.row_dimensions[source_row],
+                target_sheet.row_dimensions[target_row],
+                ("height", "outlineLevel", "collapsed"),
+            )
+        target_sheet.row_dimensions[target_row].hidden = False
+
+        for col_index in range(1, max_col + 1):
+            source_cell = source_sheet.cell(source_row, col_index)
+            value = source_cell.value
+            if source_row > HEADER_ROW and isinstance(value, str) and value.startswith("="):
+                value = translate_row_formula(
+                    value,
+                    get_column_letter(col_index),
+                    source_row,
+                    target_row,
+                )
+
+            target_cell = target_sheet.cell(row=target_row, column=col_index, value=value)
+            copy_cell_attributes(source_cell, target_cell)
+            if highlight_rows and target_row > HEADER_ROW and col_index <= last_table_col:
+                target_cell.fill = copy.copy(CHANGED_ROW_FILL)
+            if target_row > HEADER_ROW and col_index in bold_total_columns and target_cell.font:
+                font = copy.copy(target_cell.font)
+                font.bold = True
+                target_cell.font = font
+
+    last_row = len(selected_rows)
+    effective_last_col = last_column or get_column_letter(max(last_table_col, 1))
+    target_sheet.auto_filter = AutoFilter(ref=f"A1:{effective_last_col}{last_row}")
+    return target_sheet
 
 
 def copy_main_publication_to_shapka(
@@ -81,7 +224,7 @@ def copy_main_publication_to_shapka(
     for index, source_sheet in enumerate(source_sheets):
         copy_sheet_between_workbooks(source_sheet, target_wb, source_sheet.title, target_index=index)
 
-    target_wb.save(target_path)
+    save_workbook_atomically(target_wb, target_path)
 
     result.copied_rows = sum(sheet.max_row for sheet in source_sheets)
     result.copied_columns = max(sheet.max_column for sheet in source_sheets)
@@ -109,6 +252,15 @@ def copy_sheet_between_workbooks(source_sheet, target_workbook, target_sheet_nam
     copy_dimensions(source_sheet, target_sheet)
     copy_cells(source_sheet, target_sheet)
     copy_merged_cells(source_sheet, target_sheet)
+
+
+def clear_sheet_freeze_panes(sheet):
+    from openpyxl.worksheet.views import Selection
+
+    sheet.freeze_panes = None
+    for sheet_view in sheet.views.sheetView:
+        sheet_view.pane = None
+        sheet_view.selection = [Selection(activeCell="A1", sqref="A1")]
 
 
 def copy_sheet_properties(source_sheet, target_sheet):
@@ -181,8 +333,6 @@ def copy_cells(source_sheet, target_sheet):
                 value=source_cell.value,
             )
 
-            if source_cell.has_style:
-                target_cell._style = copy.copy(source_cell._style)
             if source_cell.number_format:
                 target_cell.number_format = source_cell.number_format
             if source_cell.font:
@@ -237,7 +387,7 @@ def apply_publication_changed_filter(
             sheet.auto_filter = AutoFilter(ref=f"A1:{last_column}{last_row}")
             reset_row_visibility(sheet, last_row)
 
-    wb.save(workbook_path)
+    save_workbook_atomically(wb, workbook_path)
     return result
 
 

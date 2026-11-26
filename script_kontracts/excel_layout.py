@@ -2,7 +2,13 @@ import re
 
 from openpyxl.utils import get_column_letter
 
-from config import field_mappings_public, optional_field_keys
+try:
+    from .config import field_mappings_public, optional_field_keys
+except ImportError:
+    try:
+        from script_kontracts.config import field_mappings_public, optional_field_keys
+    except ImportError:
+        from config import field_mappings_public, optional_field_keys
 from settings import HEADER_ROW, NOTICE_COLUMN
 
 

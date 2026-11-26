@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from .settings import REPORTS_DIR
+from .settings import OUTPUT_DIR
 
 
 class TeeOutput:
@@ -18,8 +18,12 @@ class TeeOutput:
             stream.flush()
 
 
-def create_log_path(reports_dir=REPORTS_DIR):
+def make_run_timestamp():
+    return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+
+def create_log_path(reports_dir=OUTPUT_DIR, prefix="zakupki", timestamp=None):
     reports_dir = Path(reports_dir)
-    reports_dir.mkdir(exist_ok=True)
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    return reports_dir / f"zakupki_{timestamp}.txt"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = timestamp or make_run_timestamp()
+    return reports_dir / f"{prefix}_{timestamp}.txt"

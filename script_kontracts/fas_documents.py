@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from docx import Document
 
-from docx_parser.common import normalize_text
+from docx_parser.common import is_protocol_filename, normalize_text
 from settings import FAS_DIR, NOTICE_NUMBER_PATTERN
 
 
@@ -36,20 +36,21 @@ class FasValidation:
     warnings: tuple[str, ...]
 
 
-def get_fas_decision(notice_number):
-    return build_fas_decision_index().get(str(notice_number))
+def get_fas_decision(notice_number, fas_dir=None):
+    target_dir = str(Path(fas_dir or FAS_DIR))
+    return build_fas_decision_index(target_dir).get(str(notice_number))
 
 
-def get_fas_decision_value(notice_number):
-    decision = get_fas_decision(notice_number)
+def get_fas_decision_value(notice_number, fas_dir=None):
+    decision = get_fas_decision(notice_number, fas_dir=fas_dir)
     return decision.value if decision else None
 
 
-@lru_cache(maxsize=1)
-def build_fas_decision_index():
+@lru_cache(maxsize=8)
+def build_fas_decision_index(fas_dir=None):
     decisions = {}
 
-    for name, content in iter_fas_documents():
+    for name, content in iter_fas_documents(fas_dir or FAS_DIR):
         decision = parse_fas_decision(name, content)
         if not decision:
             continue
@@ -70,6 +71,8 @@ def iter_fas_documents(fas_dir=FAS_DIR):
             continue
 
         if path.suffix.lower() == ".docx":
+            if is_protocol_filename(path.name):
+                continue
             yield path.name, path.read_bytes()
         elif path.suffix.lower() == ".zip":
             yield from iter_zip_documents(path)
@@ -80,12 +83,33 @@ def iter_zip_documents(path):
         for name in archive.namelist():
             if name.endswith("/") or not name.lower().endswith(".docx"):
                 continue
+            parts = Path(name).parts
+            basename = Path(name).name
+            if "__MACOSX" in parts or basename.startswith("~$") or basename.startswith("._"):
+                continue
             yield name, archive.read(name)
+
+
+def is_fas_document_text(text):
+    normalized = normalize_text(text).lower().replace("ё", "е")
+    if not normalized:
+        return False
+
+    if extract_decision_number(text):
+        return True
+
+    has_fas_marker = (
+        "федеральная антимонопольная служба" in normalized
+        or "фас россии" in normalized
+        or "уфас" in normalized
+        or "антимонопольн" in normalized
+    )
+    return has_fas_marker and "решение" in normalized[:2000]
 
 
 def parse_fas_decision(name, content):
     text = extract_docx_text(content)
-    if not text:
+    if not text or not is_fas_document_text(text):
         return None
 
     notice_numbers = tuple(sorted(set(re.findall(NOTICE_NUMBER_PATTERN, text))))
@@ -102,9 +126,9 @@ def validate_fas_decision(decision, data):
     matched_markers = []
     warnings = []
 
-    text = normalize_text(decision.text).lower()
+    text = normalize_text(decision.text).lower().replace("ё", "е")
     text_digits = re.sub(r"\D", "", decision.text)
-    text_words = set(re.findall(r"[а-яёa-z0-9]{4,}", text, flags=re.IGNORECASE))
+    text_words = set(re.findall(r"[а-яa-z0-9]{4,}", text, flags=re.IGNORECASE))
 
     inn = normalize_digits(data.get("ИНН"))
     if inn and len(inn) in (10, 12) and inn in text_digits:
@@ -213,7 +237,10 @@ def money_digit_variants(value):
 
 
 def extract_docx_text(content):
-    doc = Document(BytesIO(content))
+    try:
+        doc = Document(BytesIO(content))
+    except Exception:
+        return ""
     lines = []
 
     for paragraph in doc.paragraphs:

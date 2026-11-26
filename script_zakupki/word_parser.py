@@ -60,55 +60,74 @@ def iter_docx_files(files_dir):
     return sorted(
         path
         for path in files_dir.glob("*.docx")
-        if not path.name.startswith("~$")
+        if not path.name.startswith("~$") and not path.name.startswith("._")
     )
 
 
 def parse_purchase_word(path):
     path = Path(path)
     doc = Document(path)
-    text = collect_document_text(doc)
-    delivery_stage_summary = summarize_delivery_stages(doc)
+    tables = collect_document_tables(doc)
+    lines = collect_document_lines(doc, tables=tables)
+    text = collect_document_text(doc, tables=tables)
+    stages, delivery_stage_years = parse_delivery_stages_with_years(tables)
 
     return WordPurchaseData(
         path=path,
         notice_number=extract_notice_number(text),
         ikz=extract_ikz(text),
         drug_name=parse_drug_name(text),
-        contract_unit_price=parse_contract_unit_price(doc),
-        package_quantity=parse_package_quantity(doc),
-        budget_years=parse_budget_years(doc),
-        stages=parse_delivery_stages(doc),
-        delivery_stage_count=delivery_stage_summary["count"],
-        delivery_stage_years=delivery_stage_summary["years"],
-        document_deadlines=parse_document_deadlines(doc),
+        contract_unit_price=parse_contract_unit_price(doc, tables=tables),
+        package_quantity=parse_package_quantity(doc, tables=tables),
+        budget_years=parse_budget_years(doc, lines=lines),
+        stages=stages,
+        delivery_stage_count=len(stages),
+        delivery_stage_years=delivery_stage_years,
+        document_deadlines=parse_document_deadlines(doc, lines=lines),
     )
 
 
-def collect_document_text(doc):
+def collect_document_tables(doc):
+    return [
+        [
+            [normalize_text(cell.text) for cell in row.cells]
+            for row in table.rows
+        ]
+        for table in doc.tables
+    ]
+
+
+def collect_document_text(doc, tables=None):
     parts = [paragraph.text for paragraph in doc.paragraphs]
-    for table in doc.tables:
-        for row in table.rows:
-            parts.append(" ".join(cell.text for cell in row.cells))
+    if tables is None:
+        for table in doc.tables:
+            for row in table.rows:
+                parts.append(" ".join(cell.text for cell in row.cells))
+    else:
+        for rows in tables:
+            for row in rows:
+                parts.append(" ".join(row))
     return "\n".join(parts)
 
 
-def collect_document_lines(doc):
+def collect_document_lines(doc, tables=None):
     lines = []
     for paragraph in doc.paragraphs:
         text = normalize_text(paragraph.text)
         if text:
             lines.append(text)
-    for table in doc.tables:
-        for row in table.rows:
-            row_text = " | ".join(normalize_text(cell.text) for cell in row.cells)
+    if tables is None:
+        tables = collect_document_tables(doc)
+    for rows in tables:
+        for row in rows:
+            row_text = " | ".join(row)
             if row_text.strip(" |"):
                 lines.append(row_text)
     return lines
 
 
-def parse_budget_years(doc):
-    clause = extract_clause_text(doc, "9.1.")
+def parse_budget_years(doc, lines=None):
+    clause = extract_clause_text(doc, "9.1.", lines=lines)
     if not clause:
         return []
 
@@ -151,6 +170,24 @@ def parse_drug_name(text):
 
 def normalize_drug_name(value):
     text = normalize_text(value).strip(" .")
+    if not text:
+        return None
+
+    prefix_patterns = (
+        r"^(?:на\s+)?поставк[ауи]\s+",
+        r"^иммунобиологическ(?:ого|их)\s+",
+        r"^лекарственн(?:ого|ых)\s+препарат(?:а|ов)\s+",
+        r"^для\s+(?:иммунопрофилактики|медицинского\s+применения)\s+",
+    )
+    changed = True
+    while changed and text:
+        changed = False
+        for pattern in prefix_patterns:
+            updated = re.sub(pattern, "", text, count=1, flags=re.IGNORECASE).strip(" .")
+            if updated != text:
+                text = updated
+                changed = True
+
     if not text:
         return None
     return text[:1].upper() + text[1:]
@@ -215,14 +252,18 @@ def parse_stage(value):
     return None
 
 
-def parse_delivery_stages(doc):
-    stages = []
+def parse_delivery_stages(doc, tables=None):
+    if tables is None:
+        tables = collect_document_tables(doc)
+    stages, _ = parse_delivery_stages_with_years(tables)
+    return stages
 
-    for table in doc.tables:
-        rows = [
-            [normalize_text(cell.text) for cell in row.cells]
-            for row in table.rows
-        ]
+
+def parse_delivery_stages_with_years(tables):
+    stages = []
+    years = set()
+
+    for rows in tables:
         header_index = find_delivery_header_index(rows)
         if header_index is None:
             continue
@@ -241,6 +282,7 @@ def parse_delivery_stages(doc):
                 continue
 
             dates = parse_all_dates(row[date_col])
+            years.update(item.year for item in dates)
             delivery_date = dates[-1] if dates else None
             quantity = parse_generic_stage_quantity(row, quantity_cols)
             children_quantity = parse_stage_quantity(row[children_col]) if children_col is not None and len(row) > children_col else None
@@ -254,41 +296,7 @@ def parse_delivery_stages(doc):
                 adult_quantity=adult_quantity,
             ))
 
-    return stages
-
-
-def summarize_delivery_stages(doc):
-    years = set()
-    count = 0
-
-    for table in doc.tables:
-        rows = [
-            [normalize_text(cell.text) for cell in row.cells]
-            for row in table.rows
-        ]
-        header_index = find_delivery_header_index(rows)
-        if header_index is None:
-            continue
-
-        header_rows = rows[header_index:header_index + 3]
-        stage_col, date_col, _, _, _ = detect_delivery_columns(header_rows)
-        if stage_col is None or date_col is None:
-            continue
-
-        for row in rows[header_index + 1:]:
-            if len(row) <= max(stage_col, date_col):
-                continue
-
-            if not parse_stage(row[stage_col]):
-                continue
-
-            count += 1
-            years.update(date.year for date in parse_all_dates(row[date_col]))
-
-    return {
-        "count": count,
-        "years": sorted(years),
-    }
+    return stages, sorted(years)
 
 
 def find_delivery_header_index(rows):
@@ -363,6 +371,16 @@ def parse_generic_stage_quantity(row, quantity_cols):
     return int(total) if float(total).is_integer() else total
 
 
+PARENTHESIZED_FOOTNOTE_RE = re.compile(
+    r"(?:сноск|прил\.?|приложен|пункт|\bп\.|табл\.?|примечан|\bст\.|№)",
+    flags=re.IGNORECASE,
+)
+PARENTHESIZED_QUANTITY_RE = re.compile(
+    r"^\d[\d\s\u202f.,]*(?:\s*[а-яa-z.]{1,12})?$",
+    flags=re.IGNORECASE,
+)
+
+
 def parse_stage_quantity(value):
     text = normalize_text(value)
     if not text or text in {"-", "–"}:
@@ -370,7 +388,12 @@ def parse_stage_quantity(value):
 
     parenthesized = re.findall(r"\(([^()]*)\)", text)
     for part in reversed(parenthesized):
-        quantity = parse_number(part)
+        part_text = normalize_text(part)
+        if not part_text or PARENTHESIZED_FOOTNOTE_RE.search(part_text):
+            continue
+        if not PARENTHESIZED_QUANTITY_RE.fullmatch(part_text):
+            continue
+        quantity = parse_number(part_text)
         if quantity is not None:
             return quantity
 
@@ -385,16 +408,20 @@ def strip_quantity_footnote(value):
     if re.fullmatch(r"\d{1,3}(?:\s\d{3})+\d", text):
         return text[:-1]
 
-    decimal_match = re.fullmatch(r"(\d[\d\s]*[,\.]\d{2})\d", text)
+    # Only strip a trailing footnote digit on decimals when the integer part has
+    # space-grouped thousands (e.g. "12 345,671" -> "12 345,67"), so valid
+    # 3-decimal quantities like "0,125" are preserved.
+    decimal_match = re.fullmatch(r"(\d{1,3}(?:\s\d{3})+[,\.]\d{2})\d", text)
     if decimal_match:
         return decimal_match.group(1)
 
     return text
 
 
-def parse_contract_unit_price(doc):
-    for table in doc.tables:
-        rows = [[normalize_text(cell.text) for cell in row.cells] for row in table.rows]
+def parse_contract_unit_price(doc, tables=None):
+    if tables is None:
+        tables = collect_document_tables(doc)
+    for rows in tables:
         if not rows:
             continue
 
@@ -445,9 +472,10 @@ def detect_contract_unit_price_columns(header_rows):
     return result
 
 
-def parse_package_quantity(doc):
-    for table in doc.tables:
-        rows = [[normalize_text(cell.text) for cell in row.cells] for row in table.rows]
+def parse_package_quantity(doc, tables=None):
+    if tables is None:
+        tables = collect_document_tables(doc)
+    for rows in tables:
         if not rows:
             continue
 
@@ -503,8 +531,8 @@ def detect_package_quantity_columns(header_rows):
     return result
 
 
-def parse_document_deadlines(doc):
-    clause = find_document_deadline_clause(doc)
+def parse_document_deadlines(doc, lines=None):
+    clause = find_document_deadline_clause(doc, lines=lines)
     if not clause:
         return {}
 
@@ -521,14 +549,17 @@ def parse_document_deadlines(doc):
     return deadlines
 
 
-def find_document_deadline_clause(doc):
+def find_document_deadline_clause(doc, lines=None):
+    if lines is None:
+        lines = collect_document_lines(doc)
+
     for clause_number in ("9.4.", "9.3.", "9.5.", "10.1.", "10.2."):
-        clause = extract_clause_text(doc, clause_number)
+        clause = extract_clause_text(doc, clause_number, lines=lines)
         if is_document_deadline_text(clause):
             return clause
 
     candidates = []
-    for line in collect_document_lines(doc):
+    for line in lines:
         line_lower = normalize_text(line).lower()
         if is_document_deadline_text(line_lower) and parse_all_dates(line_lower):
             candidates.append(line)
@@ -600,7 +631,11 @@ def parse_all_date_matches(value):
 
     for match in re.finditer(r"(\d{2})\.(\d{2})\.(\d{4})", text):
         day, month, year = map(int, match.groups())
-        matches.append((date(year, month, day), match.start(), match.end()))
+        try:
+            parsed_date = date(year, month, day)
+        except ValueError:
+            continue
+        matches.append((parsed_date, match.start(), match.end()))
 
     russian_date_pattern = (
         r"[«\"]?(\d{1,2})[»\"]?\s+"
@@ -611,13 +646,18 @@ def parse_all_date_matches(value):
         day = int(match.group(1))
         month = MONTHS[match.group(2)]
         year = int(match.group(3))
-        matches.append((date(year, month, day), match.start(), match.end()))
+        try:
+            parsed_date = date(year, month, day)
+        except ValueError:
+            continue
+        matches.append((parsed_date, match.start(), match.end()))
 
     return sorted(matches, key=lambda item: item[1])
 
 
-def extract_clause_text(doc, clause_number):
-    lines = collect_document_lines(doc)
+def extract_clause_text(doc, clause_number, lines=None):
+    if lines is None:
+        lines = collect_document_lines(doc)
     clause_lines = []
     collecting = False
     clause_prefix = clause_number.rstrip(".")

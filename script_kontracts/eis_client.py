@@ -16,7 +16,7 @@ def fetch_eis_data(notice_number, attempts=EIS_RETRY_ATTEMPTS):
 
     for attempt in range(1, attempts + 1):
         try:
-            eis_data = parse_eis_by_notice_number(notice_number)
+            eis_data = parse_eis_by_notice_number(notice_number, raise_on_error=True)
             if not has_eis_error(eis_data):
                 return eis_data
 

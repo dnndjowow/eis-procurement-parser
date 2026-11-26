@@ -1,6 +1,20 @@
+import re
+import unicodedata
 from typing import List
 
 from docx import Document
+
+
+def is_protocol_filename(filename: str) -> bool:
+    filename = unicodedata.normalize('NFC', str(filename)).casefold().replace('ё', 'е')
+    filename = re.sub(r'[\s_-]+', ' ', filename)
+    # A revised contract may mention a disagreement protocol in its filename.
+    filename = re.sub(
+        r'\bс учетом протокола(?: согласования)? разногласий\b',
+        '',
+        filename,
+    )
+    return 'ппиоп' in filename or 'протокол' in filename
 
 
 def normalize_text(text: str) -> str:

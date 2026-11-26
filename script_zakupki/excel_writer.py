@@ -1,14 +1,16 @@
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from copy import copy
 import re
+import tempfile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 
-from .common import extract_notice_number, normalize_header, values_equal
+from .common import extract_notice_number, values_equal
 from .settings import DATE_FORMAT, TARGET_YEAR
 
 
@@ -18,7 +20,6 @@ FORMULA_COLUMNS_2026 = {
     "AD": "=W{row}-AE{row}",
     "AF": "=AE{row}",
     "AG": "=AF{row}",
-    "AL": "=AF{row}-(AV{row}+AX{row})",
     "AM": "=AG{row}/AP{row}",
     "AN": "=AF{row}/AP{row}",
     "AO": "=AN{row}*BU{row}",
@@ -42,11 +43,10 @@ FORMULA_COLUMNS_2027 = {
     "AD": "=W{row}-AE{row}",
     "AF": "=AE{row}",
     "AG": "=AF{row}",
-    "AL": "=AF{row}-(AW{row}+AY{row})",
     "AM": "=AG{row}/AP{row}",
     "AN": "=AF{row}/AP{row}",
     "AO": "=AN{row}*BY{row}",
-    "AP": "=SUM(AQ{row}:AT{row})",
+    "AP": "=SUM(AQ{row}:AU{row})",
     "AW": "=AV{row}*AN{row}",
     "AY": "=AX{row}*AN{row}",
     "AZ": "=AP{row}/BY{row}",
@@ -79,7 +79,7 @@ DATE_COLUMNS_BY_YEAR = {
     },
 }
 YEAR_SHEETS = [f"{year} год" for year in range(2026, 2030)]
-DATA_ROW_STYLE_TEMPLATE_ROW = 220
+DATA_ROW_STYLE_TEMPLATE_ROW = 2
 GENERAL_FORMAT_COLUMNS_BY_YEAR = {
     2027: {"CH"},
 }
@@ -158,15 +158,22 @@ def load_or_create_workbook(path):
     return workbook
 
 
-def get_excel_lock_path(workbook_path):
-    workbook_path = Path(workbook_path)
-    return workbook_path.with_name(f"~${workbook_path.name}")
-
-
-def ensure_excel_is_closed(workbook_path):
-    lock_path = get_excel_lock_path(workbook_path)
-    if lock_path.exists():
-        raise RuntimeError(f"закрой Excel-файл перед запуском: найден {lock_path.name}")
+def save_workbook_atomically(workbook, workbook_path):
+    target_path = Path(workbook_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f".{target_path.stem}_",
+        suffix=".tmp.xlsx",
+    )
+    os.close(fd)
+    temp_path = Path(temp_name)
+    try:
+        workbook.save(temp_path)
+        os.replace(temp_path, target_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def get_year_sheet(workbook, year):
@@ -190,7 +197,6 @@ def clear_publication_data_rows(sheet):
         return 0
 
     cleared_rows = 0
-    clear_fill = get_sheet_year(sheet) == 2027
     for row in sheet.iter_rows(min_row=2, max_row=sheet.max_row, max_col=sheet.max_column):
         row_has_value = any(cell.value not in (None, "") for cell in row)
         if row_has_value:
@@ -200,8 +206,7 @@ def clear_publication_data_rows(sheet):
             if isinstance(cell, MergedCell):
                 continue
             cell.value = None
-            if clear_fill:
-                cell.fill = copy(NO_FILL)
+            cell.fill = copy(NO_FILL)
 
     return cleared_rows
 
@@ -256,14 +261,15 @@ def write_purchase_row(sheet, data, apply_changes):
         value = render_row_value(value, row)
         cell = sheet[f"{column}{row}"]
         old_value = cell.value
+        date_column = is_date_column(sheet, column)
 
-        if values_equal(old_value, value):
+        if values_equal(old_value, value, is_date=date_column):
             continue
 
         changes.append(ExcelChange(cell.coordinate, old_value, value))
         if apply_changes:
             cell.value = value
-            if is_date_column(sheet, column):
+            if date_column:
                 cell.number_format = DATE_FORMAT
 
     return ExcelWriteResult(row=row, changed=bool(changes), changes=changes)
@@ -288,8 +294,6 @@ def apply_data_row_style(sheet, row, template_row=DATA_ROW_STYLE_TEMPLATE_ROW):
         if isinstance(target, MergedCell):
             continue
 
-        if source.has_style:
-            target._style = copy(source._style)
         target.font = copy(source.font)
         target.fill = copy(source.fill) if copy_fill else copy(NO_FILL)
         target.border = copy(source.border)
@@ -305,9 +309,6 @@ def apply_data_row_style(sheet, row, template_row=DATA_ROW_STYLE_TEMPLATE_ROW):
 
 def build_formula_columns(sheet, data):
     formulas = dict(get_formula_columns(sheet))
-
-    if get_sheet_year(sheet) == 2027 and data.get("AU") not in (None, ""):
-        formulas["AP"] = "=SUM(AQ{row}:AU{row})"
 
     if is_multiyear_data(data):
         nmc_column = resolve_current_year_nmc_column(sheet, data)
@@ -338,11 +339,11 @@ def is_forced_date_format_column(sheet, column):
 
 
 def is_multiyear_data(data):
-    return len(get_financing_years(data)) > 1
+    return len(get_financing_years(data)) > 1 or "-" in str(data.get("B") or "")
 
 
 def resolve_current_year_nmc_column(sheet, data):
-    target_year = get_target_year_from_contract_price_header(sheet)
+    target_year = data.get("_sheet_year") or get_sheet_year(sheet)
     years = get_financing_years(data)
     year_columns = ["X", "Y", "Z"]
 
@@ -354,19 +355,15 @@ def resolve_current_year_nmc_column(sheet, data):
     return "W"
 
 
-def get_target_year_from_contract_price_header(sheet):
-    header = str(sheet["AE1"].value or "")
-    match = re.search(r"на\s+(20\d{2})\s+год", header, flags=re.IGNORECASE)
-    if match:
-        return int(match.group(1))
-
-    return TARGET_YEAR
-
-
 def get_sheet_year(sheet):
     match = re.search(r"\b(20\d{2})\b", str(sheet.title))
     if match:
         return int(match.group(1))
+
+    header = str(sheet["AE1"].value or "")
+    header_match = re.search(r"на\s+(20\d{2})\s+год", header, flags=re.IGNORECASE)
+    if header_match:
+        return int(header_match.group(1))
 
     return TARGET_YEAR
 
@@ -390,12 +387,4 @@ def column_index(column):
     result = 0
     for char in column:
         result = result * 26 + ord(char) - ord("A") + 1
-    return result
-
-
-def find_header_columns(sheet):
-    result = {}
-    for cell in sheet[1]:
-        if cell.value not in (None, ""):
-            result[normalize_header(cell.value)] = get_column_letter(cell.column)
     return result

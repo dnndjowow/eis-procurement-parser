@@ -10,6 +10,22 @@ from .settings import EIS_CA_BUNDLE, EIS_HEADERS, EIS_RETRY_ATTEMPTS, EIS_RETRY_
 
 
 BASE_URL = "https://zakupki.gov.ru"
+NOTICE_URL_TYPES = ("ea20", "zk20", "ok20")
+RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+NORMATIVE_ACT_STOP_WORDS = {
+    "от", "в", "на", "по", "для", "с", "и", "о", "об", "к", "из", "при", "за", "до",
+    "год", "года", "г", "фз",
+}
+
+_EIS_SESSION = None
+
+
+def get_eis_session():
+    global _EIS_SESSION
+    if _EIS_SESSION is None:
+        _EIS_SESSION = requests.Session()
+    return _EIS_SESSION
+
 
 ADULT_KBK_CODES = {
     "05609010141892007244",
@@ -29,13 +45,9 @@ def find_notice_by_ikz(ikz):
     params = {"searchString": ikz}
     url = f"{BASE_URL}/epz/order/extendedsearch/results.html?{urlencode(params)}"
     response = fetch_response(url)
+    response.encoding = "utf-8"
 
-    notices = []
-    for match in re.finditer(r"\b087\d{16}\b", response.text):
-        notice = match.group(0)
-        if notice not in notices:
-            notices.append(notice)
-
+    notices = extract_notices_from_search_html(response.text)
     if not notices:
         raise ValueError(f"ЕИС: не найден номер извещения по ИКЗ {ikz}")
     if len(notices) > 1:
@@ -44,16 +56,91 @@ def find_notice_by_ikz(ikz):
     return notices[0]
 
 
-def fetch_purchase_data(notice_number):
-    common_soup = fetch_soup(
-        f"{BASE_URL}/epz/order/notice/ea20/view/common-info.html?regNumber={notice_number}"
-    )
+def extract_notices_from_search_html(html):
+    soup = BeautifulSoup(html, "html.parser")
+    notices = []
 
+    entry_blocks = soup.select(".search-registry-entry-block")
+    for block in entry_blocks:
+        for link in block.find_all("a", href=True):
+            href_match = re.search(r"regNumber=(087\d{16})", link["href"])
+            if href_match:
+                notice = href_match.group(1)
+                if notice not in notices:
+                    notices.append(notice)
+        if not notices:
+            for match in re.finditer(r"\b087\d{16}\b", block.get_text(" ")):
+                notice = match.group(0)
+                if notice not in notices:
+                    notices.append(notice)
+
+    if notices or entry_blocks:
+        return notices
+
+    for match in re.finditer(r"\b087\d{16}\b", html):
+        notice = match.group(0)
+        if notice not in notices:
+            notices.append(notice)
+
+    return notices
+
+
+def fetch_purchase_data(notice_number):
+    response = None
+    last_error = None
+    requested_url = None
+
+    for notice_type in NOTICE_URL_TYPES:
+        requested_url = f"{BASE_URL}/epz/order/notice/{notice_type}/view/common-info.html?regNumber={notice_number}"
+        try:
+            response = fetch_response(requested_url)
+            break
+        except requests.exceptions.HTTPError as error:
+            last_error = error
+            if error.response is not None and error.response.status_code == 404:
+                continue
+            raise
+
+    if response is None:
+        raise last_error
+
+    response.encoding = "utf-8"
+    common_soup = BeautifulSoup(response.text, "html.parser")
+
+    final_url = getattr(response, "url", None) or requested_url
     data = {}
     data["D"] = notice_number
-    data["R"] = f"{BASE_URL}/epz/order/notice/ea20/view/common-info.html?regNumber={notice_number}"
+    data["R"] = final_url
     data.update(parse_common_info(common_soup))
+    if data.get("P"):
+        data["P"] = enrich_normative_act(
+            data["P"],
+            kbk_values=(data.get("AH"), data.get("AI")),
+            is_quotation=is_quotation_request_url(final_url),
+        )
     return data
+
+
+def is_quotation_request_url(url):
+    return "/notice/zk" in str(url or "").lower()
+
+
+def enrich_normative_act(act, kbk_values=(), is_quotation=False):
+    text = normalize_text(act)
+    if not text:
+        return act
+
+    if re.match(r"^1512\b", text):
+        kbk_text = " ".join(str(value or "") for value in kbk_values)
+        if "2007" in kbk_text and not re.search(r"\bтуб\b", text, flags=re.IGNORECASE):
+            text = re.sub(r"^(1512)\b", r"\1 туб", text, count=1)
+        elif "2005" in kbk_text and not re.search(r"\bвич\b", text, flags=re.IGNORECASE):
+            text = re.sub(r"^(1512)\b", r"\1 вич", text, count=1)
+
+    if is_quotation and not re.search(r"(?:^|\s)зк$", text, flags=re.IGNORECASE):
+        text = f"{text} зк"
+
+    return text
 
 
 def fetch_soup(url):
@@ -62,12 +149,23 @@ def fetch_soup(url):
     return BeautifulSoup(response.text, "html.parser")
 
 
+def is_retryable_eis_error(error):
+    if isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+        return True
+    if isinstance(error, requests.exceptions.HTTPError):
+        response = error.response
+        if response is not None:
+            return response.status_code in RETRYABLE_HTTP_STATUS_CODES or response.status_code >= 500
+    return False
+
+
 def fetch_response(url, attempts=EIS_RETRY_ATTEMPTS):
     last_error = None
+    session = get_eis_session()
 
     for attempt in range(1, attempts + 1):
         try:
-            response = requests.get(
+            response = session.get(
                 url,
                 headers=EIS_HEADERS,
                 timeout=30,
@@ -77,10 +175,12 @@ def fetch_response(url, attempts=EIS_RETRY_ATTEMPTS):
             return response
         except Exception as error:
             last_error = error
+            if not is_retryable_eis_error(error):
+                raise
 
         if attempt < attempts:
             print(f"WARN ЕИС: повтор {attempt}/{attempts} ({format_eis_error(last_error)})")
-            time.sleep(EIS_RETRY_DELAY_SECONDS)
+            time.sleep(EIS_RETRY_DELAY_SECONDS * attempt)
 
     raise last_error
 
@@ -185,11 +285,29 @@ def parse_drug_from_object_name(value):
     if match:
         return normalize_drug_name(match.group(1))
 
-    return text
+    return normalize_drug_name(text)
 
 
 def normalize_drug_name(value):
     text = normalize_text(value).strip(" .")
+    if not text:
+        return None
+
+    prefix_patterns = (
+        r"^(?:на\s+)?поставк[ауи]\s+",
+        r"^иммунобиологическ(?:ого|их)\s+",
+        r"^лекарственн(?:ого|ых)\s+препарат(?:а|ов)\s+",
+        r"^для\s+(?:иммунопрофилактики|медицинского\s+применения)\s+",
+    )
+    changed = True
+    while changed and text:
+        changed = False
+        for pattern in prefix_patterns:
+            updated = re.sub(pattern, "", text, count=1, flags=re.IGNORECASE).strip(" .")
+            if updated != text:
+                text = updated
+                changed = True
+
     return text[:1].upper() + text[1:] if text else None
 
 
@@ -198,10 +316,20 @@ def parse_normative_act(value):
     if not text:
         return None
 
-    match = re.search(r"№\s*([0-9]+(?:\s*[А-ЯA-Z]+)?)", text)
-    if match:
-        act = normalize_text(match.group(1))
-        return act
+    act_pattern = r"№\s*([0-9]+)(?:(-[А-Яа-яA-Za-z]+)|\s+([А-Яа-яA-Za-z]+))?"
+    for match in re.finditer(act_pattern, text):
+        number, dash_suffix, space_suffix = match.groups()
+        if number in {"44", "223"} and (
+            (dash_suffix or "").lower() == "-фз"
+            or (space_suffix or "").lower() == "фз"
+        ):
+            continue
+
+        if dash_suffix:
+            return normalize_text(f"{number}{dash_suffix}")
+        if space_suffix and space_suffix.lower() not in NORMATIVE_ACT_STOP_WORDS and len(space_suffix) <= 5:
+            return normalize_text(f"{number} {space_suffix}")
+        return number
 
     return None
 
@@ -262,6 +390,8 @@ def parse_kbk(soup):
     if not table:
         return result
 
+    grouped_kbks = {}
+    unknown_kbks = []
     rows = table.find_all("tr")[1:]
     for row in rows:
         cells = [normalize_text(cell.get_text(" ")) for cell in row.find_all(["th", "td"])]
@@ -272,9 +402,19 @@ def parse_kbk(soup):
         if not kbk:
             continue
 
-        target_column = classify_kbk(kbk)
+        target_column, is_known = classify_kbk(kbk)
+        if not is_known and kbk not in unknown_kbks:
+            unknown_kbks.append(kbk)
         if target_column:
-            result[target_column] = kbk
+            column_values = grouped_kbks.setdefault(target_column, [])
+            if kbk not in column_values:
+                column_values.append(kbk)
+
+    for column, values in grouped_kbks.items():
+        result[column] = "\n".join(values)
+
+    if unknown_kbks:
+        result["_unknown_kbks"] = unknown_kbks
 
     return result
 
@@ -290,38 +430,18 @@ def find_kbk_table(soup):
 
 def classify_kbk(kbk):
     if kbk in CHILD_KBK_CODES:
-        return "AI"
+        return "AI", True
     if kbk in ADULT_KBK_CODES:
-        return "AH"
+        return "AH", True
 
     if "1305920" in kbk:
-        return "AI"
+        return "AI", True
 
-    return "AH"
+    return "AH", False
 
 
 def parse_medicine_table(soup):
     result = {}
-    table = find_table_by_headers(soup, ["Мнн", "Количество", "Цена за ед."])
-    if not table:
-        return result
-
-    rows = table.find_all("tr")
-    if len(rows) < 2:
-        return result
-
-    cells = [normalize_text(cell.get_text(" ")) for cell in rows[1].find_all(["th", "td"])]
-    cells = [cell for cell in cells if cell]
-    if len(cells) >= 5:
-        form_text = cells[1]
-        quantity = parse_number(cells[2])
-        unit_price = parse_number(cells[3])
-        if quantity is not None:
-            result["_eis_quantity"] = quantity
-        if unit_price is not None:
-            result["_eis_unit_price"] = unit_price
-        result["_eis_form_text"] = form_text
-
     variant_table = find_table_by_headers(soup, ["Код позиции", "Цена за ед."])
     if variant_table:
         text = normalize_text(variant_table.get_text(" "))

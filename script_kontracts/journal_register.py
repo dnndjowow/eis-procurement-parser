@@ -2,16 +2,25 @@ import copy
 import re
 from dataclasses import dataclass
 
+from openpyxl.styles import PatternFill
+
 from excel_tools import (
     build_header_column_map,
     CellChange,
     get_compare_cell_value,
+    get_date_value,
+    get_number_value,
     normalize_header,
     resolve_column,
     values_are_equal,
 )
 from excel_layout import JOURNAL_FIELD_MAPPINGS, JOURNAL_SHEET_NAME
-from settings import FULL_CONTRACT_PRICE_FIELD
+from settings import DATE_CELL_FORMAT, FULL_CONTRACT_PRICE_FIELD
+
+
+SHORT_DATE_FORMAT = DATE_CELL_FORMAT
+PRICE_NUMBER_FORMAT = "#,##0.00"
+NO_FILL = PatternFill(fill_type=None)
 
 
 PUBLIC_SOURCE_FIELDS = {
@@ -257,7 +266,16 @@ def build_journal_data(public_sheet, row, data, public_values_sheet=None, notice
             if warnings is not None:
                 warnings.extend(kosgu_warnings)
         elif field_key == "Цена контракта":
-            journal_data[field_key] = data.get(FULL_CONTRACT_PRICE_FIELD) or data.get(field_key)
+            raw_price = data.get(FULL_CONTRACT_PRICE_FIELD) or data.get(field_key)
+            numeric_price = get_number_value({"Цена контракта": raw_price}, "Цена контракта")
+            if numeric_price is not None:
+                journal_data[field_key] = int(numeric_price) if float(numeric_price).is_integer() else numeric_price
+            else:
+                journal_data[field_key] = raw_price
+        elif field_key == "Дата заключения контракта":
+            raw_date = data.get(field_key)
+            parsed_date = get_date_value({"Дата заключения контракта": raw_date}, "Дата заключения контракта")
+            journal_data[field_key] = parsed_date if parsed_date is not None else raw_date
         elif field_key in PUBLIC_SOURCE_FIELDS:
             journal_data[field_key] = get_public_value(public_sheet, row, field_key, public_values_sheet)
         else:
@@ -271,7 +289,13 @@ def is_positive_price(value):
         return False
 
     try:
-        number = float(str(value).replace(" ", "").replace("\u202f", "").replace(",", "."))
+        number = float(
+            str(value)
+            .replace(" ", "")
+            .replace("\u00a0", "")
+            .replace("\u202f", "")
+            .replace(",", ".")
+        )
     except ValueError:
         return False
 
@@ -351,6 +375,7 @@ def copy_row_style(sheet, source_row, target_row):
         target_cell = sheet.cell(target_row, column)
         if source_cell.has_style:
             target_cell._style = copy.copy(source_cell._style)
+        target_cell.fill = copy.copy(NO_FILL)
         if source_cell.number_format:
             target_cell.number_format = source_cell.number_format
         if source_cell.alignment:
@@ -405,9 +430,15 @@ def write_journal_register(
         ))
         if apply_changes:
             cell.value = value
+            if field_key == "Дата заключения контракта":
+                cell.number_format = SHORT_DATE_FORMAT
+            elif field_key == "Цена контракта":
+                cell.number_format = PRICE_NUMBER_FORMAT
         changed = True
 
     if apply_changes:
+        for col_index in range(1, journal_sheet.max_column + 1):
+            journal_sheet.cell(target_row, col_index).fill = copy.copy(NO_FILL)
         warnings.extend(validate_written_kosgu(journal_sheet, target_row, journal_data.get("КОСГУ")))
 
     return JournalRegisterResult(changed=changed, changes=changes, warnings=warnings, row=target_row)

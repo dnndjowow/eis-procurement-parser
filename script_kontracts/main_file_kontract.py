@@ -13,7 +13,7 @@ from data_checks import (
     get_missing_fields,
     validate_data,
 )
-from document_search import find_document_pair
+from document_search import find_document_pair, read_docx_text
 from eis_client import fetch_eis_data, format_eis_error
 from excel_tools import (
     CellChange,
@@ -21,6 +21,7 @@ from excel_tools import (
     get_date_value,
     get_number_value,
     iter_notice_rows,
+    save_workbook_atomically,
     values_are_equal,
     write_data_to_row,
 )
@@ -28,30 +29,35 @@ from excel_layout import (
     JOURNAL_SHEET_NAME,
     find_execution_sheet,
     get_publication_sheets,
+    validate_execution_sheet,
+    validate_journal_sheet,
+    validate_publication_sheet,
     validate_workbook_structure,
 )
 from execution_monthly import write_execution_by_month
 from fas_documents import (
     FAS_APPROVAL_FIELD,
     FAS_NOTIFICATION_FIELD,
+    build_fas_decision_index,
     get_fas_decision,
     validate_fas_decision,
 )
 from journal_register import write_journal_register
-from logging_utils import TeeOutput, create_log_path
+from logging_utils import TeeOutput, create_log_path, make_run_timestamp
 from parser_docx import parse_document_pair
 from public_sync import (
-    apply_publication_changed_filter,
-    copy_main_publication_to_shapka,
+    copy_selected_rows_sheet,
+    find_input_excel_file,
 )
 from settings import (
     BASE_DIR,
-    EXCEL_PATH,
     FAS_PRICE_THRESHOLD,
-    FILES_DIR,
     FULL_CONTRACT_PRICE_FIELD,
     FULL_EIS_CONTRACT_PRICE_FIELD,
     HEADER_ROW,
+    INPUT_DIR,
+    KONTRACTS_TEMPLATE_PATH,
+    OUTPUT_DIR,
     STAGE_NAMES,
     STAGE_SUFFIXES,
     TARGET_BUDGET_YEAR,
@@ -68,13 +74,17 @@ class ProcessResult:
     price_report_lines: list[str] = field(default_factory=list)
     fas_status: str = ""
     fas_report_lines: list[str] = field(default_factory=list)
+    missing_field_lines: list[str] = field(default_factory=list)
+    quantity_warning_lines: list[str] = field(default_factory=list)
     publication_changed: bool = False
+    selected_rows: list[tuple[str, int]] = field(default_factory=list)
 
 
 @dataclass
 class RunMainResult:
     report_lines: list[str] = field(default_factory=list)
     changed_publication_notices: list[str] = field(default_factory=list)
+    output_excel_path: object = None
 
 
 @dataclass
@@ -215,7 +225,10 @@ def normalize_number_for_excel(value):
 
 
 def apply_country_origin_shares(result):
-    countries = extract_country_origin_items(result.get("Страна происхождения Товара"))
+    countries = extract_country_origin_items(
+        result.get("Страна происхождения Товара")
+        or result.get("Производство готовой лекарственной формы")
+    )
     if not countries:
         return
 
@@ -283,7 +296,7 @@ def is_numeric_price(value):
     return get_number_value({"Цена контракта": value}, "Цена контракта") is not None
 
 
-def apply_fas_data(data, notice_number):
+def apply_fas_data(data, notice_number, fas_dir=INPUT_DIR):
     price = get_number_value(data, "Цена контракта")
     if price is None or price <= FAS_PRICE_THRESHOLD:
         return FasApplyResult()
@@ -299,7 +312,7 @@ def apply_fas_data(data, notice_number):
             report_lines=[f'    - ФАС не требуется: {message}'],
         )
 
-    decision = get_fas_decision(notice_number)
+    decision = get_fas_decision(notice_number, fas_dir=fas_dir)
     if not decision:
         warning = (
             f'цена контракта больше {format_number_for_message(FAS_PRICE_THRESHOLD)}, '
@@ -460,11 +473,12 @@ def process_notice(
     notice_number,
     targets,
     journal_sheet,
-    files_dir=FILES_DIR,
+    files_dir=INPUT_DIR,
     journal_values_sheet=None,
     execution_sheet=None,
     execution_values_sheet=None,
     write_enabled=True,
+    on_before_write=None,
 ):
     try:
         document_pair = find_document_pair(notice_number, files_dir)
@@ -493,28 +507,38 @@ def process_notice(
         return ProcessResult("document_error")
 
     data = merge_data(eis_data, protocol_data, contract_data)
-    fas_result = apply_fas_data(data, notice_number)
+    fas_result = apply_fas_data(data, notice_number, fas_dir=files_dir)
     filled_fields, total_fields = count_excel_fields(data)
 
-    if not validate_data(data):
-        missing_fields = ', '.join(get_missing_fields(data))
+    missing_fields_list = get_missing_fields(data)
+    missing_warnings = []
+    missing_field_lines = []
+    if missing_fields_list:
+        missing_text = ', '.join(missing_fields_list)
+        missing_warnings.append(f'не найдены поля (заполнить вручную): {missing_text}')
+        missing_field_lines.append(f'    - Не найдены поля (заполнить вручную): {missing_text}')
         print(
-            f'ERR {notice_number}: ошибка проверки данных, '
-            f'данные Excel {filled_fields}/{total_fields}, не найдены поля: {missing_fields}'
+            f'WARN {notice_number}: не найдены поля ({filled_fields}/{total_fields}, '
+            f'заполнить вручную): {missing_text}'
         )
-        return ProcessResult("validation_error")
 
-    suspicious_warnings = fas_result.warnings + check_suspicious_data(data)
-    for warning in suspicious_warnings:
+    suspicious_warnings = missing_warnings + fas_result.warnings + check_suspicious_data(data)
+    for warning in fas_result.warnings + check_suspicious_data(data):
         print(f'WARN {notice_number}: {warning}')
 
     publication_targets, target_warnings = select_publication_targets(data, targets)
     if not publication_targets:
+        for warning in target_warnings:
+            print(f'WARN {notice_number}: {warning}')
+        print(f'ERR {notice_number}: не найден подходящий годовой лист публикации для записи')
         return ProcessResult(
             "validation_error",
             warning_count=len(suspicious_warnings) + len(target_warnings),
             warnings=suspicious_warnings + target_warnings,
         )
+
+    if write_enabled and on_before_write is not None:
+        on_before_write()
 
     publication_results = []
     for target, year_data in publication_targets:
@@ -584,8 +608,15 @@ def process_notice(
         if is_delivery_control_change(change) and change.kind != 'FORMAT'
     ]
     price_report_lines = build_price_report_lines(data)
+    quantity_warning_lines = [
+        f'    - WARN: {warning}'
+        for warning in publication_warnings
+        if 'не сходится общее количество товара' in warning
+    ]
     status_prefix = 'CHANGE' if control_changes or price_report_lines else 'OK'
     fas_status_suffix = f'; {fas_result.status}' if fas_result.status else ''
+
+    selected_rows = [(target.sheet.title, target.row) for target, _ in publication_targets]
 
     if changed:
         print(
@@ -601,7 +632,10 @@ def process_notice(
             price_report_lines=price_report_lines,
             fas_status=fas_result.status,
             fas_report_lines=fas_result.report_lines,
+            missing_field_lines=missing_field_lines,
+            quantity_warning_lines=quantity_warning_lines,
             publication_changed=publication_changed,
+            selected_rows=selected_rows,
         )
 
     print(
@@ -617,7 +651,10 @@ def process_notice(
         price_report_lines=price_report_lines,
         fas_status=fas_result.status,
         fas_report_lines=fas_result.report_lines,
+        missing_field_lines=missing_field_lines,
+        quantity_warning_lines=quantity_warning_lines,
         publication_changed=publication_changed,
+        selected_rows=selected_rows,
     )
 
 
@@ -669,38 +706,86 @@ def clear_output_sheets(workbook, values_workbook):
     return journal_cells, execution_cells
 
 
-def run_main(workbook_path=EXCEL_PATH, files_dir=FILES_DIR, write_enabled=True):
-    if write_enabled:
+def validate_input_and_template(source_wb, template_wb):
+    errors = []
+    publication_sheets = get_publication_sheets(source_wb)
+    if not publication_sheets:
+        errors.append("во входном Excel не найдены листы публикации по годам (например, '2026 год')")
+    else:
+        for sheet in publication_sheets:
+            errors.extend(validate_publication_sheet(sheet, sheet.title))
+
+    if JOURNAL_SHEET_NAME not in template_wb.sheetnames:
+        errors.append(f"в шаблоне не найден лист {JOURNAL_SHEET_NAME}")
+    else:
+        errors.extend(validate_journal_sheet(template_wb[JOURNAL_SHEET_NAME]))
+
+    try:
+        execution_sheet = find_execution_sheet(template_wb)
+    except KeyError as e:
+        errors.append(str(e).strip("'"))
+    else:
+        errors.extend(validate_execution_sheet(execution_sheet))
+
+    return errors
+
+
+def run_main(
+    input_dir=INPUT_DIR,
+    output_dir=OUTPUT_DIR,
+    template_path=KONTRACTS_TEMPLATE_PATH,
+    source_excel_path=None,
+    output_excel_path=None,
+    write_enabled=True,
+    timestamp=None,
+):
+    from pathlib import Path
+
+    input_dir = Path(input_dir)
+    output_dir = Path(output_dir)
+    template_path = Path(template_path)
+
+    read_docx_text.cache_clear()
+    build_fas_decision_index.cache_clear()
+
+    if not template_path.exists():
+        print(f'ERR: не найден шаблон контрактов: {template_path}')
+        return RunMainResult()
+
+    if source_excel_path is None:
         try:
-            ensure_excel_is_closed(workbook_path)
-        except RuntimeError as e:
+            source_excel_path = find_input_excel_file(input_dir)
+        except (FileNotFoundError, ValueError) as e:
             print(f'ERR: {e}')
             return RunMainResult()
     else:
-        print('Режим проверки: запись в Excel отключена')
+        source_excel_path = Path(source_excel_path)
+        if not source_excel_path.exists():
+            print(f'ERR: не найден входной Excel-файл: {source_excel_path}')
+            return RunMainResult()
 
-    wb = load_workbook(workbook_path)
-    values_wb = load_workbook(workbook_path, data_only=True)
-    structure_errors = validate_workbook_structure(wb)
+    print(f'Входная папка: {input_dir}')
+    print(f'Входной Excel публикации: {source_excel_path.name}')
+
+    source_wb = load_workbook(source_excel_path)
+    source_values_wb = load_workbook(source_excel_path, data_only=True)
+    output_wb = load_workbook(template_path)
+    output_values_wb = load_workbook(template_path, data_only=True)
+
+    structure_errors = validate_input_and_template(source_wb, output_wb)
     if structure_errors:
         print('ERR: структура Excel не подходит')
         for error in structure_errors:
             print(f'ERR: {error}')
         return RunMainResult()
 
-    if write_enabled:
-        journal_cleared, execution_cleared = clear_output_sheets(wb, values_wb)
-        print(
-            'Очищены листы перед запуском: '
-            f'{JOURNAL_SHEET_NAME} ({journal_cleared} ячеек), '
-            f'{find_execution_sheet(wb).title} ({execution_cleared} ячеек)'
-        )
+    clear_output_sheets(output_wb, output_values_wb)
 
-    journal_sheet = wb[JOURNAL_SHEET_NAME]
-    journal_values_sheet = values_wb[JOURNAL_SHEET_NAME]
-    execution_sheet = find_execution_sheet(wb)
-    execution_values_sheet = find_execution_sheet(values_wb)
-    notice_targets = build_notice_targets(wb, values_wb)
+    journal_sheet = output_wb[JOURNAL_SHEET_NAME]
+    journal_values_sheet = output_values_wb[JOURNAL_SHEET_NAME]
+    execution_sheet = find_execution_sheet(output_wb)
+    execution_values_sheet = find_execution_sheet(output_values_wb)
+    notice_targets = build_notice_targets(source_wb, source_values_wb)
 
     processed = 0
     unchanged = 0
@@ -711,6 +796,7 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=FILES_DIR, write_enabled=True):
     suspicious_warnings = 0
     report_lines = []
     changed_publication_notices = []
+    included_rows_by_sheet = {}
 
     for notice_number, targets in sorted(
         notice_targets.items(),
@@ -725,7 +811,7 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=FILES_DIR, write_enabled=True):
                 notice_number,
                 targets,
                 journal_sheet,
-                files_dir,
+                input_dir,
                 journal_values_sheet,
                 execution_sheet,
                 execution_values_sheet,
@@ -736,6 +822,9 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=FILES_DIR, write_enabled=True):
             report_lines.extend(build_notice_report_lines(notice_number, result))
             if result.publication_changed:
                 changed_publication_notices.append(notice_number)
+            if status in ("processed", "unchanged"):
+                for sheet_title, row_number in result.selected_rows:
+                    included_rows_by_sheet.setdefault(sheet_title, set()).add(row_number)
         except Exception as e:
             validation_errors += 1
             print(f'ERR {notice_number}: непредвиденная ошибка ({e})')
@@ -754,17 +843,45 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=FILES_DIR, write_enabled=True):
         else:
             validation_errors += 1
 
-    if processed and write_enabled:
-        prepare_workbook_for_recalculation(wb)
-        wb.save(workbook_path)
+    saved_excel_path = None
+    total_ready = processed + unchanged
+    if total_ready and write_enabled:
+        sheet_insert_index = 0
+        for source_sheet in get_publication_sheets(source_wb):
+            rows_for_sheet = included_rows_by_sheet.get(source_sheet.title)
+            if not rows_for_sheet:
+                continue
+            copy_selected_rows_sheet(
+                source_sheet,
+                output_wb,
+                source_sheet.title,
+                rows_for_sheet,
+                target_index=sheet_insert_index,
+                highlight_rows=True,
+            )
+            sheet_insert_index += 1
+
+        if output_excel_path is None:
+            run_ts = timestamp or make_run_timestamp()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output_excel_path = output_dir / f'kontracts_{run_ts}.xlsx'
+        else:
+            output_excel_path = Path(output_excel_path)
+
+        prepare_workbook_for_recalculation(output_wb)
+        save_workbook_atomically(output_wb, output_excel_path)
+        saved_excel_path = output_excel_path
+        try:
+            display_path = saved_excel_path.relative_to(BASE_DIR)
+        except ValueError:
+            display_path = saved_excel_path
+        print(f'Готовый Excel сохранен: {display_path}')
+    elif not total_ready:
+        print('WARN: ни один контракт не обработан; Excel-файл в output не создан')
 
     print('')
     print('Итог:')
-    if write_enabled:
-        print(f'Записано в Excel: {processed}')
-    else:
-        print(f'Будет изменено в Excel: {processed}')
-    print(f'Без изменений: {unchanged}')
+    print(f'Обработано контрактов: {total_ready}')
     print(f'Пропущено без документов: {skipped}')
     print(f'Ошибок ЕИС: {eis_errors}')
     print(f'Ошибок документов: {document_errors}')
@@ -774,6 +891,7 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=FILES_DIR, write_enabled=True):
     return RunMainResult(
         report_lines=report_lines,
         changed_publication_notices=changed_publication_notices,
+        output_excel_path=saved_excel_path,
     )
 
 
@@ -788,6 +906,8 @@ def build_notice_report_lines(notice_number, result):
         not result.control_changes
         and not result.price_report_lines
         and not result.fas_report_lines
+        and not result.missing_field_lines
+        and not result.quantity_warning_lines
     ):
         return []
 
@@ -796,6 +916,8 @@ def build_notice_report_lines(notice_number, result):
         lines.append(format_change_line(change))
     lines.extend(result.price_report_lines)
     lines.extend(result.fas_report_lines)
+    lines.extend(result.missing_field_lines)
+    lines.extend(result.quantity_warning_lines)
 
     return lines
 
@@ -857,51 +979,52 @@ def write_detailed_report(log_file, report_lines):
     log_file.flush()
 
 
+def clear_output_directory(output_dir):
+    import shutil
+    from pathlib import Path
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for path in output_dir.iterdir():
+        if path.name == '.gitkeep':
+            continue
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+
+
 def main(
-    workbook_path=EXCEL_PATH,
-    files_dir=FILES_DIR,
+    input_dir=INPUT_DIR,
+    output_dir=OUTPUT_DIR,
+    template_path=KONTRACTS_TEMPLATE_PATH,
+    source_excel_path=None,
     write_enabled=True,
-    refresh_publication_from_main=False,
-    apply_changed_filter=False,
 ):
-    log_path = create_log_path()
+    clear_output_directory(output_dir)
+    timestamp = make_run_timestamp()
+    log_path = create_log_path(output_dir, prefix='kontracts', timestamp=timestamp)
     original_stdout = sys.stdout
     run_result = RunMainResult()
 
     with open(log_path, 'w', encoding='utf-8') as log_file:
         sys.stdout = TeeOutput(original_stdout, log_file)
         try:
-            if refresh_publication_from_main and write_enabled:
-                import_result = copy_main_publication_to_shapka(target_path=workbook_path)
-                if import_result.errors:
-                    for error in import_result.errors:
-                        print(f'ERR: {error}')
-                    write_detailed_report(log_file, [])
-                    print(f'Лог сохранен: {log_path.relative_to(BASE_DIR)}')
-                    return run_result
-
-                print(
-                    'Публикация обновлена из основной таблицы: '
-                    f'{import_result.copied_rows} строк, {import_result.copied_columns} колонок'
-                )
-
-            run_result = run_main(workbook_path, files_dir, write_enabled=write_enabled)
-
-            if apply_changed_filter and write_enabled:
-                filter_result = apply_publication_changed_filter(
-                    run_result.changed_publication_notices,
-                    workbook_path=workbook_path,
-                )
-                if filter_result.errors:
-                    for error in filter_result.errors:
-                        print(f'ERR: {error}')
-                elif filter_result.notice_count:
-                    print(f'Фильтр включен по измененным строкам: {filter_result.notice_count}')
-                else:
-                    print('Фильтр по измененным строкам не включен: измененных строк нет')
+            run_result = run_main(
+                input_dir=input_dir,
+                output_dir=output_dir,
+                template_path=template_path,
+                source_excel_path=source_excel_path,
+                write_enabled=write_enabled,
+                timestamp=timestamp,
+            )
 
             write_detailed_report(log_file, run_result.report_lines)
-            print(f'Лог сохранен: {log_path.relative_to(BASE_DIR)}')
+            try:
+                display_log_path = log_path.relative_to(BASE_DIR)
+            except ValueError:
+                display_log_path = log_path
+            print(f'Отчет сохранен: {display_log_path}')
         finally:
             sys.stdout = original_stdout
 
@@ -911,14 +1034,18 @@ def main(
 def parse_args():
     parser = argparse.ArgumentParser(description='Парсер контрактов и протоколов')
     parser.add_argument(
-        '--write',
-        action='store_true',
-        required=True,
-        help='записать данные в Excel',
+        '--input',
+        default=str(INPUT_DIR),
+        help='папка со входными Word и Excel файлами',
+    )
+    parser.add_argument(
+        '--output',
+        default=str(OUTPUT_DIR),
+        help='папка для сохранения готового Excel и отчета',
     )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    main(write_enabled=args.write)
+    main(input_dir=args.input, output_dir=args.output)

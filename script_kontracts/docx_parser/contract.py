@@ -123,6 +123,29 @@ def normalize_form_value(value: str) -> str:
     return re.sub(r"(\d)\s*[xх]\s*(\d)", r"\1x\2", value, flags=re.IGNORECASE)
 
 
+def strip_trade_name_prefix(form_value: str, trade_name: str) -> str:
+    value = normalize_text(form_value)
+    trade = normalize_text(trade_name)
+    if not value or not trade:
+        return value
+
+    trade_candidates = [
+        re.sub(r"^\s*\d+\.\s*", "", part).strip()
+        for part in re.split(r"[;\n]+", trade)
+        if part.strip()
+    ]
+    for candidate in trade_candidates:
+        base_trade = re.sub(r"[®™©*\s]+$", "", candidate).strip()
+        if not base_trade:
+            continue
+        pattern = re.compile(rf"^{re.escape(base_trade)}[®™©*\s]*[,;:]\s*", flags=re.IGNORECASE)
+        stripped = pattern.sub("", value, count=1).strip()
+        if stripped and stripped != value:
+            return stripped
+
+    return value
+
+
 def is_registration_value(value: str) -> bool:
     value_lower = normalize_text(value).lower()
 
@@ -211,11 +234,10 @@ def unique_funding_rows(rows: List[Dict[str, str]]) -> List[Dict[str, str]]:
 def normalize_price_amount(amount: str, kopecks: str = "") -> str:
     amount = normalize_text(amount)
 
-    if re.search(r"[,.]\d{1,2}\b", amount):
-        cleaned = re.sub(r"[^\d,.]", "", amount).replace(".", ",")
-        rubles, cents = cleaned.split(",", 1)
-        rubles = normalize_digits(rubles)
-        cents = normalize_digits(cents)[:2].ljust(2, "0")
+    decimal_match = re.match(r"^(.*)[,.](\d{1,2})\s*$", amount)
+    if decimal_match:
+        rubles = normalize_digits(decimal_match.group(1))
+        cents = normalize_digits(decimal_match.group(2))[:2].ljust(2, "0")
         return f"{rubles},{cents}" if rubles else ""
 
     rubles = normalize_digits(amount)
@@ -810,8 +832,8 @@ class ContractParser:
                         continue
                     value = row[form_col]
                     trade = row[trade_col] if trade_col != -1 and len(row) > trade_col else ""
-                    if trade and value.lower().startswith(trade.lower() + ','):
-                        value = value[len(trade) + 1:].strip()
+                    if trade:
+                        value = strip_trade_name_prefix(value, trade)
                     form_values.append(value)
                 result["Форма выпуска в соответствии с регистрационным удостоверением лекарственного препарата"] = format_values(form_values)
             if unit_col != -1:
@@ -940,6 +962,7 @@ class ContractParser:
                 elif key == "Единица измерения":
                     value = normalize_unit_value(value)
                 elif key == "Форма выпуска в соответствии с регистрационным удостоверением лекарственного препарата":
+                    value = strip_trade_name_prefix(value, needed_fields.get("Торговое наименование", ""))
                     value = normalize_form_value(value)
                 result[key] = value
 

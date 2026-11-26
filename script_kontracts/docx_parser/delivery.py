@@ -104,29 +104,67 @@ def parse_number(value: str) -> Optional[Union[int, float]]:
     return number
 
 
+def strip_quantity_footnote(value: str) -> str:
+    text = normalize_text(value)
+
+    # В ряде шаблонов Word номер сноски приклеивается к числу:
+    # "977 2451" означает "977 245" + сноска 1, а не 9 772 451.
+    if re.fullmatch(r"\d{1,3}(?:\s\d{3})+\d", text):
+        return text[:-1]
+
+    decimal_match = re.fullmatch(r"(\d[\d\s]*[,.]\d{2})\d", text)
+    if decimal_match:
+        return decimal_match.group(1)
+
+    return text
+
+
+def parse_stage_quantity(value: str) -> Optional[Union[int, float]]:
+    text = normalize_text(value)
+    if not text or text in {"-", "–"}:
+        return None
+
+    parenthesized = re.findall(r"\(([^()]*)\)", text)
+    for part in reversed(parenthesized):
+        quantity = parse_number(part)
+        if quantity is not None:
+            return quantity
+
+    return parse_number(strip_quantity_footnote(text))
+
+
 def normalize_key(value: str) -> str:
     return re.sub(r"[^а-яa-z0-9]", "", normalize_text(value).lower().replace("ё", "е"))
+
+
+def _safe_date(year: int, month: int, day: int) -> Optional[date]:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
 
 
 def parse_date(value: str) -> Optional[date]:
     text = normalize_text(value).lower()
 
-    match = re.search(r'(\d{2})\.(\d{2})\.(\d{4})', text)
-    if match:
+    for match in re.finditer(r'(\d{2})\.(\d{2})\.(\d{4})', text):
         day, month, year = map(int, match.groups())
-        return date(year, month, day)
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            return parsed
 
-    match = re.search(
+    for match in re.finditer(
         r'[«"]?(\d{1,2})[»"]?\s+'
         r'(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)'
         r'\s+(\d{4})',
-        text
-    )
-    if match:
+        text,
+    ):
         day = int(match.group(1))
         month = MONTHS[match.group(2)]
         year = int(match.group(3))
-        return date(year, month, day)
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            return parsed
 
     return None
 
@@ -137,7 +175,9 @@ def parse_all_date_matches(value: str) -> List[tuple[date, int, int]]:
 
     for match in re.finditer(r'(\d{2})\.(\d{2})\.(\d{4})', text):
         day, month, year = map(int, match.groups())
-        dates.append((date(year, month, day), match.start(), match.end()))
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            dates.append((parsed, match.start(), match.end()))
 
     russian_date_pattern = (
         r'[«"]?(\d{1,2})[»"]?\s+'
@@ -148,7 +188,9 @@ def parse_all_date_matches(value: str) -> List[tuple[date, int, int]]:
         day = int(match.group(1))
         month = MONTHS[match.group(2)]
         year = int(match.group(3))
-        dates.append((date(year, month, day), match.start(), match.end()))
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            dates.append((parsed, match.start(), match.end()))
 
     return sorted(dates, key=lambda item: item[1])
 
@@ -216,7 +258,7 @@ def parse_delivery_stage_table(doc: Document) -> Dict[str, object]:
             if not quantity_cells:
                 quantity_cells = row[delivery_date_col + 1:]
 
-            quantities = [parse_number(cell) for cell in quantity_cells]
+            quantities = [parse_stage_quantity(cell) for cell in quantity_cells]
             quantities = [
                 quantity
                 for quantity in quantities
@@ -381,7 +423,7 @@ def parse_stage_deadlines(text: str) -> Dict[str, date]:
         after_segment = text[stage_match.end():next_start]
         dates = parse_all_dates(after_segment)
         if dates:
-            deadlines[stage] = dates[0]
+            deadlines[stage] = dates[-1]
 
     return deadlines
 

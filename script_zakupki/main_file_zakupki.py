@@ -10,14 +10,22 @@ if __package__ in (None, ""):
 from .eis_client import fetch_purchase_data, find_notice_by_ikz
 from .excel_writer import (
     clear_publication_data_rows,
-    ensure_excel_is_closed,
+    get_financing_years,
     get_year_sheet,
     get_year_sheets,
+    is_multiyear_data,
     load_or_create_workbook,
+    save_workbook_atomically,
     write_purchase_row,
 )
-from .logging_utils import TeeOutput, create_log_path
-from .settings import BASE_DIR, EXCEL_PATH, TARGET_YEAR, ZAKUPKI_FILES_DIR
+from .logging_utils import TeeOutput, create_log_path, make_run_timestamp
+from .settings import (
+    BASE_DIR,
+    INPUT_DIR,
+    OUTPUT_DIR,
+    TARGET_YEAR,
+    ZAKUPKI_TEMPLATE_PATH,
+)
 from .word_parser import iter_docx_files, parse_purchase_word
 
 
@@ -239,12 +247,20 @@ def add_stage_data(data, word_data, delivery_year):
 
     data["_clear_columns"] = get_stage_output_columns(delivery_year)
 
-    target_year_stages = [
+    matching_stages = [
         stage
         for stage in word_data.stages
         if stage_matches_delivery_year(stage, delivery_year)
-    ][:len(stage_columns)]
+    ]
+    target_year_stages = matching_stages[:len(stage_columns)]
+    overflow_stages = matching_stages[len(stage_columns):]
+    undated_stages = [stage for stage in word_data.stages if not stage.delivery_date]
+
     data["_selected_stages"] = target_year_stages
+    if overflow_stages:
+        data["_overflow_stages"] = overflow_stages
+    if undated_stages:
+        data["_undated_stages"] = undated_stages
 
     for index, stage_data in enumerate(target_year_stages):
         output_stage = list(stage_columns)[index]
@@ -284,10 +300,13 @@ def add_stage_data(data, word_data, delivery_year):
 
     if has_adults:
         data[adult_total_column] = make_sum_value(adult_formula_parts, fallback=adult_total)
+    elif has_children:
+        data[adult_total_column] = 0
 
     if has_generic and not has_children and not has_adults:
         if data.get("AI") and not data.get("AH"):
             data[children_total_column] = "=AP{row}"
+            data[adult_total_column] = 0
         elif data.get("AH") and not data.get("AI"):
             data[children_total_column] = 0
             data[adult_total_column] = "=AP{row}"
@@ -361,34 +380,33 @@ def format_formula_number(value):
     return str(value).replace(",", ".")
 
 
-def run_main(workbook_path=EXCEL_PATH, files_dir=ZAKUPKI_FILES_DIR, word_paths=None, write_enabled=False):
-    if write_enabled:
-        try:
-            ensure_excel_is_closed(workbook_path)
-        except RuntimeError as error:
-            print(f"ERR: {error}")
-            return
+def run_main(
+    input_dir=INPUT_DIR,
+    output_dir=OUTPUT_DIR,
+    template_path=ZAKUPKI_TEMPLATE_PATH,
+    output_excel_path=None,
+    word_paths=None,
+    write_enabled=True,
+    timestamp=None,
+):
+    input_dir = Path(input_dir)
+    output_dir = Path(output_dir)
+    template_path = Path(template_path)
 
-    word_files = collect_word_files(files_dir, word_paths)
+    word_files = collect_word_files(input_dir, word_paths)
     if not word_files:
-        print(f"ERR: Word-файлы закупок не найдены: {files_dir}")
-        return
+        print(f"ERR: Word-файлы закупок не найдены: {input_dir}")
+        return None
 
-    print("Режим проверки: запись в Excel отключена" if not write_enabled else "Режим записи в Excel")
-    print(f"Excel: {workbook_path}")
+    print(f"Входная папка: {input_dir}")
     print(f"Word-файлов: {len(word_files)}")
-
-    workbook = load_or_create_workbook(workbook_path)
-    year_sheets = get_year_sheets(workbook)
-    cleared_rows = clear_year_sheets(year_sheets)
-    clear_action = "Excel очищен" if write_enabled else "Excel будет очищен"
-    print(f"{clear_action}: старых строк {cleared_rows}")
 
     processed = 0
     changed = 0
     errors = 0
     warnings_count = 0
     problem_report_lines = []
+    prepared_items = []
 
     for word_file in word_files:
         try:
@@ -402,49 +420,79 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=ZAKUPKI_FILES_DIR, word_paths=N
             continue
 
         processed += 1
+        prepared_items.append((word_file, word_data, data_rows))
 
-        for data in data_rows:
-            sheet_year = data.get("_sheet_year")
-            sheet = get_year_sheet(workbook, sheet_year)
-            if sheet is None:
-                warnings_count += 1
-                identifier = data.get("D", word_file.name)
-                warning = f"нет листа для года поставки {sheet_year}"
-                problem_report_lines.append(f"{identifier}:")
-                problem_report_lines.append(f"    - WARN: {warning}")
-                print(f"WARN {identifier}: {warning}")
-                continue
+    saved_excel_path = None
+    if prepared_items:
+        workbook = load_or_create_workbook(template_path)
+        year_sheets = get_year_sheets(workbook)
+        clear_year_sheets(year_sheets)
+        written_sheet_names = set()
 
-            item_warnings = check_purchase_warnings(data, word_data)
-            if item_warnings:
-                identifier = data.get("D", word_file.name)
-                problem_report_lines.append(f"{identifier}:")
-                for warning in item_warnings:
+        for word_file, word_data, data_rows in prepared_items:
+            for data in data_rows:
+                sheet_year = data.get("_sheet_year")
+                sheet = get_year_sheet(workbook, sheet_year)
+                if sheet is None:
                     warnings_count += 1
+                    identifier = data.get("D", word_file.name)
+                    warning = f"нет листа для года поставки {sheet_year}"
+                    problem_report_lines.append(f"{identifier}:")
                     problem_report_lines.append(f"    - WARN: {warning}")
                     print(f"WARN {identifier}: {warning}")
+                    continue
 
-            result = write_purchase_row(sheet, data, apply_changes=True)
-            if result.changed:
-                changed += 1
-                action = "записано" if write_enabled else "будет записано"
+                item_warnings = check_purchase_warnings(data, word_data)
+                if item_warnings:
+                    identifier = data.get("D", word_file.name)
+                    problem_report_lines.append(f"{identifier}:")
+                    for warning in item_warnings:
+                        warnings_count += 1
+                        problem_report_lines.append(f"    - WARN: {warning}")
+                        print(f"WARN {identifier}: {warning}")
+
+                result = write_purchase_row(sheet, data, apply_changes=True)
+                if result.changed:
+                    changed += 1
+                    written_sheet_names.add(sheet.title)
+                    action = "записано" if write_enabled else "будет записано"
+                else:
+                    action = "без изменений"
+
+                print(
+                    f"OK  {data['D']}: лист {sheet.title}, строка {result.row}; "
+                    f"бюджет {data.get('A')}; период {data.get('B')}; "
+                    f"Word {word_file.name}; ячеек {len(result.changes)}; {action}"
+                )
+
+        if written_sheet_names:
+            for sheet_name in list(workbook.sheetnames):
+                if sheet_name not in written_sheet_names:
+                    del workbook[sheet_name]
+
+        if changed and write_enabled:
+            if output_excel_path is None:
+                run_ts = timestamp or make_run_timestamp()
+                output_dir.mkdir(parents=True, exist_ok=True)
+                output_excel_path = output_dir / f"zakupki_{run_ts}.xlsx"
             else:
-                action = "без изменений"
+                output_excel_path = Path(output_excel_path)
 
-            print(
-                f"OK  {data['D']}: лист {sheet.title}, строка {result.row}; "
-                f"бюджет {data.get('A')}; период {data.get('B')}; "
-                f"Word {word_file.name}; ячеек {len(result.changes)}; {action}"
-            )
-
-    if (changed or cleared_rows) and write_enabled:
-        prepare_workbook_for_recalculation(workbook)
-        workbook.save(workbook_path)
+            prepare_workbook_for_recalculation(workbook)
+            save_workbook_atomically(workbook, output_excel_path)
+            saved_excel_path = output_excel_path
+            try:
+                display_path = saved_excel_path.relative_to(BASE_DIR)
+            except ValueError:
+                display_path = saved_excel_path
+            print(f"Готовый Excel сохранен: {display_path}")
+    else:
+        print("WARN: ни один файл не обработан успешно; Excel-файл в output не создан")
 
     print("")
     print("Итог:")
     print(f"Обработано Word-файлов: {processed}")
-    print(f"Изменено строк: {changed}")
+    print(f"Записано строк: {changed}")
     print(f"Предупреждений: {warnings_count}")
     print(f"Ошибок: {errors}")
     print("")
@@ -454,6 +502,8 @@ def run_main(workbook_path=EXCEL_PATH, files_dir=ZAKUPKI_FILES_DIR, word_paths=N
             print(line)
     else:
         print("Проблемных закупок нет")
+
+    return saved_excel_path
 
 
 def clear_year_sheets(year_sheets):
@@ -480,6 +530,22 @@ def check_purchase_warnings(data, word_data):
         if not stage.delivery_date:
             warnings.append(f"по {stage.stage} этапу не найден срок поставки")
 
+    for stage in data.get("_undated_stages", []):
+        warnings.append(f"по {stage.stage} этапу не найден срок поставки (этап не попал в лист {sheet_year} года)")
+
+    overflow_stages = data.get("_overflow_stages", [])
+    if overflow_stages:
+        max_stages = len(get_stage_columns(sheet_year))
+        skipped_labels = ", ".join(stage.stage for stage in overflow_stages)
+        warnings.append(
+            f"для листа {sheet_year} года найдено {len(selected_stages) + len(overflow_stages)} этапов, "
+            f"но в шаблоне предусмотрено только {max_stages}; пропущены этапы: {skipped_labels}"
+        )
+
+    unknown_kbks = data.get("_unknown_kbks", [])
+    if unknown_kbks:
+        warnings.append(f"неизвестный КБК (отнесен к основному AH): {', '.join(unknown_kbks)}")
+
     if not data.get("AH") and not data.get("AI"):
         warnings.append(f"не найден КБК для бюджета {budget_label}")
 
@@ -491,11 +557,7 @@ def check_purchase_warnings(data, word_data):
 
 
 def is_multiyear_purchase(data):
-    years = get_financing_years(data)
-    if len(years) > 1:
-        return True
-
-    return "-" in str(data.get("B") or "")
+    return is_multiyear_data(data)
 
 
 def get_target_year_nmc_column(data, target_year=None):
@@ -511,33 +573,63 @@ def get_target_year_nmc_column(data, target_year=None):
     return "W"
 
 
-def get_financing_years(data):
-    years = data.get("_financing_years")
-    if years:
-        return [int(year) for year in years]
+def clear_output_directory(output_dir):
+    import shutil
 
-    return [int(year) for year in re.findall(r"20\d{2}", str(data.get("B") or ""))]
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for path in output_dir.iterdir():
+        if path.name == ".gitkeep":
+            continue
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
 
 
-def main(workbook_path=EXCEL_PATH, files_dir=ZAKUPKI_FILES_DIR, word_paths=None, write_enabled=False):
-    log_path = create_log_path()
+def main(
+    input_dir=INPUT_DIR,
+    output_dir=OUTPUT_DIR,
+    template_path=ZAKUPKI_TEMPLATE_PATH,
+    word_paths=None,
+    write_enabled=True,
+):
+    clear_output_directory(output_dir)
+    timestamp = make_run_timestamp()
+    log_path = create_log_path(output_dir, prefix="zakupki", timestamp=timestamp)
     original_stdout = sys.stdout
+    saved_excel_path = None
 
     with open(log_path, "w", encoding="utf-8") as log_file:
         sys.stdout = TeeOutput(original_stdout, log_file)
         try:
-            run_main(
-                workbook_path=workbook_path,
-                files_dir=files_dir,
+            saved_excel_path = run_main(
+                input_dir=input_dir,
+                output_dir=output_dir,
+                template_path=template_path,
                 word_paths=word_paths,
                 write_enabled=write_enabled,
+                timestamp=timestamp,
             )
-            print(f"Лог сохранен: {log_path.relative_to(BASE_DIR)}")
+            try:
+                display_log_path = log_path.relative_to(BASE_DIR)
+            except ValueError:
+                display_log_path = log_path
+            print(f"Отчет сохранен: {display_log_path}")
         finally:
             sys.stdout = original_stdout
 
+    return saved_excel_path
+
 
 def prepare_workbook_for_recalculation(workbook):
+    from openpyxl.worksheet.views import Selection
+
+    for sheet in workbook.worksheets:
+        sheet.freeze_panes = None
+        for sheet_view in sheet.views.sheetView:
+            sheet_view.pane = None
+            sheet_view.selection = [Selection(activeCell="A1", sqref="A1")]
     workbook.calculation.calcMode = "auto"
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True
@@ -545,26 +637,15 @@ def prepare_workbook_for_recalculation(workbook):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Парсер закупок")
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--check",
-        action="store_true",
-        help="проверить закупки без записи",
-    )
-    mode_group.add_argument(
-        "--write",
-        action="store_true",
-        help="записать данные по закупкам в Excel",
+    parser.add_argument(
+        "--input",
+        default=str(INPUT_DIR),
+        help="папка со входными Word-файлами закупок",
     )
     parser.add_argument(
-        "--excel",
-        default=str(EXCEL_PATH),
-        help="путь к Excel-файлу закупок",
-    )
-    parser.add_argument(
-        "--files",
-        default=str(ZAKUPKI_FILES_DIR),
-        help="папка с Word-файлами закупок",
+        "--output",
+        default=str(OUTPUT_DIR),
+        help="папка для сохранения готового Excel и отчета",
     )
     parser.add_argument(
         "--word",
@@ -577,8 +658,7 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     main(
-        workbook_path=Path(args.excel),
-        files_dir=Path(args.files),
+        input_dir=Path(args.input),
+        output_dir=Path(args.output),
         word_paths=args.word,
-        write_enabled=args.write,
     )

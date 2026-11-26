@@ -1,4 +1,8 @@
+import ast
+import operator
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -6,7 +10,13 @@ from pathlib import Path
 from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.utils.datetime import from_excel
 
-from config import field_mappings_public, optional_field_keys
+try:
+    from .config import field_mappings_public, optional_field_keys
+except ImportError:
+    try:
+        from script_kontracts.config import field_mappings_public, optional_field_keys
+    except ImportError:
+        from config import field_mappings_public, optional_field_keys
 from excel_layout import PUBLICATION_SHEET_NAME
 from settings import (
     DATE_CELL_FORMAT,
@@ -176,12 +186,18 @@ def normalize_excel_compare_value(value, field_key):
             date_match = re.search(r'(\d{2})\.(\d{2})\.(\d{4})', value)
             if date_match:
                 day, month, year = map(int, date_match.groups())
-                return date(year, month, day)
+                try:
+                    return date(year, month, day)
+                except ValueError:
+                    return value
 
             date_match = re.search(r'(\d{4})-(\d{2})-(\d{2})', value)
             if date_match:
                 year, month, day = map(int, date_match.groups())
-                return date(year, month, day)
+                try:
+                    return date(year, month, day)
+                except ValueError:
+                    return value
 
         return value
 
@@ -240,7 +256,13 @@ def get_long_digit_identifier(value):
 
 def to_compare_number(value):
     if isinstance(value, str):
-        value = value.replace(" ", "").replace("\u202f", "").replace(",", ".")
+        value = (
+            value
+            .replace(" ", "")
+            .replace("\u00a0", "")
+            .replace("\u202f", "")
+            .replace(",", ".")
+        )
 
     return float(value)
 
@@ -530,15 +552,268 @@ def get_formula_reference_value(cell, values_sheet=None, seen=None):
     return cell.value
 
 
+BINARY_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
+
+UNARY_OPERATORS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _eval_arithmetic_node(node):
+    if isinstance(node, ast.Expression):
+        return _eval_arithmetic_node(node.body)
+
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        raise ValueError("Неподдерживаемая константа")
+
+    if isinstance(node, ast.UnaryOp) and type(node.op) in UNARY_OPERATORS:
+        return UNARY_OPERATORS[type(node.op)](_eval_arithmetic_node(node.operand))
+
+    if isinstance(node, ast.BinOp) and type(node.op) in BINARY_OPERATORS:
+        left = _eval_arithmetic_node(node.left)
+        right = _eval_arithmetic_node(node.right)
+        return BINARY_OPERATORS[type(node.op)](left, right)
+
+    raise ValueError("Неподдерживаемая операция в формуле")
+
+
 def calculate_simple_formula(formula):
-    expression = formula.lstrip('=').replace(',', '.')
-    if not re.fullmatch(r'[\d\s\u202f.+\-*/()]+', expression):
+    expression = (
+        formula.lstrip('=')
+        .replace('\u00a0', '')
+        .replace('\u202f', '')
+        .replace(',', '.')
+    )
+    if not re.fullmatch(r'[\d\s.+\-*/()]+', expression):
         return None
 
     try:
-        return eval(expression, {"__builtins__": {}}, {})
+        parsed = ast.parse(expression, mode='eval')
+        return _eval_arithmetic_node(parsed)
     except Exception:
         return None
+
+
+def resolve_data_field_value(data, field_key):
+    if field_key in data:
+        return True, data[field_key]
+
+    if '/' in field_key:
+        parts = [part.strip() for part in field_key.split('/') if part.strip()]
+        for part in reversed(parts):
+            if part in data and data[part] not in (None, ''):
+                return True, data[part]
+        for part in reversed(parts):
+            if part in data:
+                return True, data[part]
+
+    return False, None
+
+
+def find_header_column_by_parts(sheet, required_parts, excluded_parts=()):
+    for cell in sheet[HEADER_ROW]:
+        header = normalize_header(cell.value)
+        if not header:
+            continue
+        if all(part in header for part in required_parts) and not any(part in header for part in excluded_parts):
+            return get_column_letter(cell.column)
+
+    return None
+
+
+def find_security_form_column(sheet):
+    return find_header_column_by_parts(sheet, ("обеспечение", "форма"), excluded_parts=("антидемпинг",))
+
+
+def fill_default_security_form(sheet, row, values_sheet=None, apply_changes=True, sheet_name=PUBLICATION_SHEET_NAME):
+    column = find_security_form_column(sheet)
+    if not column:
+        return WriteResult(changed=False, changes=[], warnings=[])
+
+    cell = sheet[f"{column}{row}"]
+    existing = get_compare_cell_value(cell, values_sheet)
+    if existing not in (None, "") and str(existing).strip():
+        return WriteResult(changed=False, changes=[], warnings=[])
+
+    change = CellChange(
+        sheet_name,
+        cell.coordinate,
+        "Обеспечение исп. ГК Форма",
+        existing,
+        "нг",
+    )
+    if apply_changes:
+        cell.value = "нг"
+
+    return WriteResult(changed=True, changes=[change], warnings=[])
+
+
+def calculate_protocol_reduction_percent(sheet, data, row, values_sheet=None):
+    reduction_col = find_header_column_by_parts(sheet, ("процентное", "снижение", "протокол")) or "AA"
+    base_col = "W"
+    reduction_formula = sheet[f"{reduction_col}{row}"].value
+    if isinstance(reduction_formula, str) and reduction_formula.startswith("="):
+        match = re.search(r"\(\(([A-Z]{1,3})\d+-", reduction_formula)
+        if match:
+            base_col = match.group(1)
+
+    nmck_raw = get_compare_cell_value(sheet[f"{base_col}{row}"], values_sheet)
+    nmck = get_number_value({"nmck": nmck_raw}, "nmck")
+    if (nmck is None or nmck <= 0) and base_col != "W":
+        nmck_raw = get_compare_cell_value(sheet[f"W{row}"], values_sheet)
+        nmck = get_number_value({"nmck": nmck_raw}, "nmck")
+
+    protocol_price = get_number_value(data, "Цена по протоколу")
+    if protocol_price is None:
+        protocol_col = find_header_column_by_parts(sheet, ("цена", "протокол")) or "AC"
+        protocol_raw = get_compare_cell_value(sheet[f"{protocol_col}{row}"], values_sheet)
+        protocol_price = get_number_value({"p": protocol_raw}, "p")
+
+    if nmck is None or nmck <= 0 or protocol_price is None:
+        return None
+
+    return ((nmck - protocol_price) / nmck) * 100
+
+
+def fill_antidumping_measures(sheet, data, row, values_sheet=None, apply_changes=True, sheet_name=PUBLICATION_SHEET_NAME):
+    reduction_pct = calculate_protocol_reduction_percent(sheet, data, row, values_sheet)
+    if reduction_pct is None or reduction_pct <= 25:
+        return WriteResult(changed=False, changes=[], warnings=[])
+
+    security_col = find_security_form_column(sheet)
+    antidumping_form_col = find_header_column_by_parts(sheet, ("антидемпинг", "форма"))
+    antidumping_pct_col = find_header_column_by_parts(sheet, ("антидемпинг", "%"))
+
+    changes = []
+    changed = False
+
+    if antidumping_form_col and security_col:
+        security_value = get_compare_cell_value(sheet[f"{security_col}{row}"], values_sheet)
+        if security_value not in (None, "") and str(security_value).strip():
+            form_cell = sheet[f"{antidumping_form_col}{row}"]
+            old_form = get_compare_cell_value(form_cell, values_sheet)
+            if not values_are_equal(old_form, security_value, "Антидемпинговые меры Форма"):
+                changes.append(CellChange(
+                    sheet_name,
+                    form_cell.coordinate,
+                    "Антидемпинговые меры Форма",
+                    old_form,
+                    security_value,
+                ))
+                if apply_changes:
+                    form_cell.value = security_value
+                changed = True
+
+    if antidumping_pct_col:
+        pct_value = round(reduction_pct, 2)
+        if float(pct_value).is_integer():
+            pct_value = int(pct_value)
+        pct_cell = sheet[f"{antidumping_pct_col}{row}"]
+        old_pct = get_compare_cell_value(pct_cell, values_sheet)
+        if not values_are_equal(old_pct, pct_value, "Антидемпинговые меры %"):
+            changes.append(CellChange(
+                sheet_name,
+                pct_cell.coordinate,
+                "Антидемпинговые меры %",
+                old_pct,
+                pct_value,
+            ))
+            if apply_changes:
+                pct_cell.value = pct_value
+                pct_cell.number_format = "#,##0.00"
+            changed = True
+
+    return WriteResult(changed=changed, changes=changes, warnings=[])
+
+
+def find_exact_header_column(sheet, expected_header):
+    expected_norm = normalize_header(expected_header)
+    for cell in sheet[HEADER_ROW]:
+        if normalize_header(cell.value) == expected_norm:
+            return get_column_letter(cell.column)
+    return None
+
+
+def clear_smp_column(sheet, row, apply_changes=True, sheet_name=PUBLICATION_SHEET_NAME):
+    smp_col = find_exact_header_column(sheet, "СМП")
+    if not smp_col:
+        return WriteResult(changed=False, changes=[], warnings=[])
+
+    cell = sheet[f"{smp_col}{row}"]
+    if cell.value in (None, ""):
+        return WriteResult(changed=False, changes=[], warnings=[])
+
+    change = CellChange(sheet_name, cell.coordinate, "СМП", cell.value, None)
+    if apply_changes:
+        cell.value = None
+    return WriteResult(changed=True, changes=[change], warnings=[])
+
+
+def _format_qty_for_warning(value):
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{float(value):.2f}".replace(".", ",")
+
+
+def _evaluate_total_breakdown_cell(sheet, col, row, total_qty, values_sheet=None):
+    cell = sheet[f"{col}{row}"]
+    raw = cell.value
+    if isinstance(raw, str) and raw.startswith("="):
+        if re.fullmatch(rf"=\s*AP{row}\s*", raw, flags=re.IGNORECASE):
+            return total_qty
+        calculated = calculate_cell_formula(cell, values_sheet)
+        if calculated is not None:
+            return get_number_value({"v": calculated}, "v")
+
+    val = get_compare_cell_value(cell, values_sheet)
+    return get_number_value({"v": val}, "v")
+
+
+def check_total_vs_children_adult_quantities(sheet, data, row, values_sheet=None, sheet_name=PUBLICATION_SHEET_NAME):
+    children_col = find_header_column_by_parts(sheet, ("итого", "кол-во", "дети"))
+    adults_col = find_header_column_by_parts(sheet, ("итого", "кол-во", "взросл"))
+    if not children_col and not adults_col:
+        return []
+
+    total_qty = get_number_value(data, "Общее количество товара")
+    if total_qty is None:
+        total_raw = get_compare_cell_value(sheet[f"AP{row}"], values_sheet)
+        total_qty = get_number_value({"v": total_raw}, "v")
+    if total_qty is None:
+        return []
+
+    children_qty = (
+        _evaluate_total_breakdown_cell(sheet, children_col, row, total_qty, values_sheet)
+        if children_col
+        else None
+    )
+    adults_qty = (
+        _evaluate_total_breakdown_cell(sheet, adults_col, row, total_qty, values_sheet)
+        if adults_col
+        else None
+    )
+    if children_qty is None and adults_qty is None:
+        return []
+
+    children_num = children_qty or 0
+    adults_num = adults_qty or 0
+    if abs(total_qty - (children_num + adults_num)) > 0.01:
+        return [
+            f"{sheet_name}: не сходится общее количество товара "
+            f"({_format_qty_for_warning(total_qty)}) с суммой детей "
+            f"({_format_qty_for_warning(children_num)}) и взрослых "
+            f"({_format_qty_for_warning(adults_num)})"
+        ]
+
+    return []
 
 
 def write_data_to_row(
@@ -556,12 +831,13 @@ def write_data_to_row(
     warnings = []
 
     for field_key, column_or_header in field_mappings_public:
-        if field_key in data:
+        found_in_data, raw_new_value = resolve_data_field_value(data, field_key)
+        if found_in_data:
             try:
                 column = resolve_public_column(sheet, field_key, column_or_header, header_columns)
             except ValueError as error:
                 if field_key in optional_field_keys:
-                    if data.get(field_key) in (None, ""):
+                    if raw_new_value in (None, ""):
                         continue
                     warnings.append(str(error))
                     continue
@@ -571,7 +847,7 @@ def write_data_to_row(
                 continue
 
             old_value = get_compare_cell_value(cell, values_sheet)
-            new_value = normalize_public_write_value(field_key, data[field_key])
+            new_value = normalize_public_write_value(field_key, raw_new_value)
             needs_numeric_type_fix = (
                 field_key in NUMERIC_PUBLIC_FIELDS
                 and isinstance(new_value, (int, float))
@@ -616,6 +892,38 @@ def write_data_to_row(
             if apply_changes and is_optional_date_field(field_key):
                 sheet[f'{column}{row}'].number_format = DATE_CELL_FORMAT
 
+    security_result = fill_default_security_form(
+        sheet,
+        row,
+        values_sheet=values_sheet,
+        apply_changes=apply_changes,
+        sheet_name=sheet_name,
+    )
+    changed = changed or security_result.changed
+    changes.extend(security_result.changes)
+    warnings.extend(security_result.warnings)
+
+    antidumping_result = fill_antidumping_measures(
+        sheet,
+        data,
+        row,
+        values_sheet=values_sheet,
+        apply_changes=apply_changes,
+        sheet_name=sheet_name,
+    )
+    changed = changed or antidumping_result.changed
+    changes.extend(antidumping_result.changes)
+    warnings.extend(antidumping_result.warnings)
+
+    smp_result = clear_smp_column(
+        sheet,
+        row,
+        apply_changes=apply_changes,
+        sheet_name=sheet_name,
+    )
+    changed = changed or smp_result.changed
+    changes.extend(smp_result.changes)
+
     price_result = write_price_calculation_block(
         sheet,
         data,
@@ -626,6 +934,16 @@ def write_data_to_row(
     changed = changed or price_result.changed
     changes.extend(price_result.changes)
     warnings.extend(price_result.warnings)
+
+    warnings.extend(
+        check_total_vs_children_adult_quantities(
+            sheet,
+            data,
+            row,
+            values_sheet=values_sheet,
+            sheet_name=sheet_name,
+        )
+    )
 
     return WriteResult(changed=changed, changes=changes, warnings=warnings)
 
@@ -639,3 +957,21 @@ def ensure_excel_is_closed(workbook_path=EXCEL_PATH):
     lock_path = get_excel_lock_path(workbook_path)
     if lock_path.exists():
         raise RuntimeError(f'закрой Excel-файл перед запуском: найден {lock_path.name}')
+
+
+def save_workbook_atomically(workbook, workbook_path):
+    target_path = Path(workbook_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(target_path.parent),
+        prefix=f'.{target_path.stem}_',
+        suffix='.tmp.xlsx',
+    )
+    os.close(fd)
+    temp_path = Path(temp_name)
+    try:
+        workbook.save(temp_path)
+        os.replace(temp_path, target_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise

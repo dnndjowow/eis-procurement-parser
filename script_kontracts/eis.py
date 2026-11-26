@@ -12,7 +12,6 @@ DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-    'Accept-Encoding': 'gzip, deflate, br',
     'Connection': 'keep-alive',
     'Referer': 'https://zakupki.gov.ru/',
     'Upgrade-Insecure-Requests': '1',
@@ -121,15 +120,32 @@ def find_contract_urls_by_notice_number(notice_number, headers=None):
 
     return contract_urls
 
-def parse_eis_by_notice_number(notice_number, path_json=None, headers=None):
+def _save_json_file(path_json, payload):
+    if not path_json:
+        return
+
+    parent_dir = os.path.dirname(path_json)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    with open(path_json, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def parse_eis_by_notice_number(notice_number, path_json=None, headers=None, raise_on_error=False):
     """
     Ищет карточку контракта по номеру извещения/закупки и парсит первую найденную карточку.
     """
     contract_urls = find_contract_urls_by_notice_number(notice_number, headers=headers)
-    return parse_eis_page(contract_urls[0], path_json=path_json, headers=headers)
+    return parse_eis_page(
+        contract_urls[0],
+        path_json=path_json,
+        headers=headers,
+        raise_on_error=raise_on_error,
+    )
 
 # Основная функция для парсинга страницы
-def parse_eis_page(url, path_json=None, headers=None):
+def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
     """
     Парсит страницу контракта EIS и возвращает данные в виде словаря
     
@@ -137,6 +153,7 @@ def parse_eis_page(url, path_json=None, headers=None):
         url (str): URL страницы контракта
         path_json (str, optional): Путь для сохранения JSON. Если None, не сохраняет.
         headers (dict, optional): Заголовки HTTP-запроса
+        raise_on_error (bool, optional): Пробрасывать исключения вместо возврата словаря ошибок
     
     Returns:
         dict: Словарь с данными контракта
@@ -147,7 +164,7 @@ def parse_eis_page(url, path_json=None, headers=None):
     
     try:
         # Отправляем GET-запрос к сайту
-        response = requests.get(url, headers=headers, timeout=10, verify=get_eis_verify())
+        response = requests.get(url, headers=headers, timeout=30, verify=get_eis_verify())
         response.raise_for_status()
         
         response.encoding = 'utf-8'
@@ -177,13 +194,14 @@ def parse_eis_page(url, path_json=None, headers=None):
         
         # 1. Дата заключения контракта
         date_conclusion = soup.find('span', class_='section__title', string='Дата заключения контракта')
-        if date_conclusion:
-            date_conclusion_value = date_conclusion.find_next('span', class_='section__info').text.strip()
-        else:
-            date_conclusion_value = "Не найдено"
+        if not date_conclusion:
             date_conclusion = soup.find(lambda tag: tag.name == 'span' and 'Дата заключения контракта' in tag.text)
-            if date_conclusion:
-                date_conclusion_value = date_conclusion.find_next('span', class_='section__info').text.strip()
+
+        date_conclusion_value = "Не найдено"
+        if date_conclusion:
+            date_conclusion_info = date_conclusion.find_next('span', class_='section__info')
+            if date_conclusion_info:
+                date_conclusion_value = date_conclusion_info.text.strip()
 
         # 2. Цена контракта
         price = soup.find('span', class_='section__title', string='Цена контракта')
@@ -277,12 +295,7 @@ def parse_eis_page(url, path_json=None, headers=None):
         }
         
         # Сохраняем в файл, если указан путь
-        if path_json:
-            # Создаем директорию если она не существует
-            os.makedirs(os.path.dirname(path_json), exist_ok=True)
-            
-            with open(path_json, 'w', encoding='utf-8') as f:
-                json.dump(eis_data, f, ensure_ascii=False, indent=2)
+        _save_json_file(path_json, eis_data)
         
         return eis_data
 
@@ -300,9 +313,9 @@ def parse_eis_page(url, path_json=None, headers=None):
             }
         }
         
-        if path_json:
-            with open(path_json, 'w', encoding='utf-8') as f:
-                json.dump(error_data, f, ensure_ascii=False, indent=2)
+        _save_json_file(path_json, error_data)
+        if raise_on_error:
+            raise
         
         print(f"Ошибка при подключении к сайту: {e}")
         return error_data
@@ -321,9 +334,9 @@ def parse_eis_page(url, path_json=None, headers=None):
             }
         }
         
-        if path_json:
-            with open(path_json, 'w', encoding='utf-8') as f:
-                json.dump(error_data, f, ensure_ascii=False, indent=2)
+        _save_json_file(path_json, error_data)
+        if raise_on_error:
+            raise
         
         print(f"Ошибка при обработке данных: {e}")
         import traceback

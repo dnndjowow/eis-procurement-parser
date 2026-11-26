@@ -4,13 +4,13 @@ from pathlib import Path
 
 from docx import Document
 
-from docx_parser.common import collect_document_lines, normalize_text
+from docx_parser.common import collect_document_lines, is_protocol_filename, normalize_text
+from fas_documents import is_fas_document_text
 from settings import FILES_DIR
 
 
 def is_protocol_file(path):
-    filename = path.name.lower()
-    return 'ппиоп' in filename or 'протокол' in filename
+    return is_protocol_filename(path.name)
 
 
 def is_docx_file(path):
@@ -51,16 +51,22 @@ def is_protocol_document(path):
     )
 
 
+def is_fas_document(path):
+    if is_protocol_file(path):
+        return False
+
+    return is_fas_document_text(read_docx_text(str(path)))
+
+
 def is_contract_document(path):
-    filename = path.name.lower()
-    if 'ппиоп' in filename or 'протокол' in filename:
+    if is_protocol_file(path) or is_fas_document(path):
         return False
 
     text = normalize_text(read_docx_text(str(path))).lower()[:3000]
     return (
         'государственный контракт' in text
         or 'контракт №' in text
-        or 'контракт N' in text
+        or 'контракт n' in text
         or 'проект государственного контракта' in text
     )
 
@@ -76,6 +82,8 @@ def find_documents_by_content(notice_number, files_dir, known_files):
     for path in files_dir.glob('*.docx'):
         if not is_docx_file(path) or path in known_files:
             continue
+        if is_fas_document(path):
+            continue
         if document_contains_notice(path, notice_number):
             content_files.append(path)
 
@@ -87,7 +95,7 @@ def find_document_files(notice_number, files_dir=FILES_DIR):
     matched_files = [
         path
         for path in files_dir.glob(f'*{notice_number}*.docx')
-        if is_docx_file(path)
+        if is_docx_file(path) and not is_fas_document(path)
     ]
 
     protocol_files = [path for path in matched_files if is_protocol_file(path)]

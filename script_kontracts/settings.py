@@ -2,14 +2,17 @@ from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-EXCEL_DIR = BASE_DIR / "files_excel"
+INPUT_DIR = BASE_DIR / "input"
+OUTPUT_DIR = BASE_DIR / "output"
+TEMPLATES_DIR = BASE_DIR / "templates"
 
-EXCEL_PATH = EXCEL_DIR / "Shapka_New.xlsx"
-MAIN_PUBLICATION_EXCEL_PATH = EXCEL_DIR / "Publikatsia_zakupochnykh_protsedur_v_2026_godu.xlsx"
+KONTRACTS_TEMPLATE_PATH = TEMPLATES_DIR / "kontracts_template.xlsx"
+EXCEL_PATH = KONTRACTS_TEMPLATE_PATH
+MAIN_PUBLICATION_EXCEL_PATH = INPUT_DIR
 PUBLICATION_SYNC_LAST_COLUMN = "DH"
-FILES_DIR = BASE_DIR / "files_kontract"
-FAS_DIR = BASE_DIR / "files_fas"
-REPORTS_DIR = BASE_DIR / "reports"
+FILES_DIR = INPUT_DIR
+FAS_DIR = INPUT_DIR
+REPORTS_DIR = OUTPUT_DIR
 EIS_CA_BUNDLE = BASE_DIR / "certs" / "eis_cacert.pem"
 
 HEADER_ROW = 1
