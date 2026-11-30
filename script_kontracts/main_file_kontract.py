@@ -44,6 +44,7 @@ from fas_documents import (
 )
 from journal_register import write_journal_register
 from logging_utils import TeeOutput, create_log_path, make_run_timestamp
+from mz543_report import build_mz543_entry, write_mz543_report
 from parser_docx import parse_document_pair
 from public_sync import (
     copy_selected_rows_sheet,
@@ -78,6 +79,7 @@ class ProcessResult:
     quantity_warning_lines: list[str] = field(default_factory=list)
     publication_changed: bool = False
     selected_rows: list[tuple[str, int]] = field(default_factory=list)
+    mz543_entry: object = None
 
 
 @dataclass
@@ -617,6 +619,15 @@ def process_notice(
     fas_status_suffix = f'; {fas_result.status}' if fas_result.status else ''
 
     selected_rows = [(target.sheet.title, target.row) for target, _ in publication_targets]
+    mz543_entry = build_mz543_entry(
+        public_sheet=primary_target.sheet,
+        row=primary_target.row,
+        data=data,
+        public_values_sheet=primary_target.values_sheet,
+    )
+    for warning in mz543_entry.warnings:
+        print(f'WARN {notice_number}: {warning}')
+    warnings.extend(mz543_entry.warnings)
 
     if changed:
         print(
@@ -636,6 +647,7 @@ def process_notice(
             quantity_warning_lines=quantity_warning_lines,
             publication_changed=publication_changed,
             selected_rows=selected_rows,
+            mz543_entry=mz543_entry,
         )
 
     print(
@@ -655,6 +667,7 @@ def process_notice(
         quantity_warning_lines=quantity_warning_lines,
         publication_changed=publication_changed,
         selected_rows=selected_rows,
+        mz543_entry=mz543_entry,
     )
 
 
@@ -797,6 +810,7 @@ def run_main(
     report_lines = []
     changed_publication_notices = []
     included_rows_by_sheet = {}
+    mz543_entries = []
 
     for notice_number, targets in sorted(
         notice_targets.items(),
@@ -825,6 +839,8 @@ def run_main(
             if status in ("processed", "unchanged"):
                 for sheet_title, row_number in result.selected_rows:
                     included_rows_by_sheet.setdefault(sheet_title, set()).add(row_number)
+                if result.mz543_entry is not None:
+                    mz543_entries.append(result.mz543_entry)
         except Exception as e:
             validation_errors += 1
             print(f'ERR {notice_number}: непредвиденная ошибка ({e})')
@@ -860,6 +876,8 @@ def run_main(
                 highlight_rows=True,
             )
             sheet_insert_index += 1
+
+        write_mz543_report(output_wb, mz543_entries)
 
         if output_excel_path is None:
             run_ts = timestamp or make_run_timestamp()

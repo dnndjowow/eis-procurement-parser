@@ -14,6 +14,7 @@ from settings import HEADER_ROW, NOTICE_COLUMN
 
 PUBLICATION_SHEET_NAME = "Публикация"
 JOURNAL_SHEET_NAME = "Журнал регистр"
+MZ543_SHEET_NAME = "МЗ №543"
 EXECUTION_SHEET_ALIASES = {"исппомес"}
 PUBLICATION_YEAR_SHEET_PATTERN = re.compile(r"^20\d{2}\s+год$")
 

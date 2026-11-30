@@ -267,7 +267,21 @@ def extract_sheet_rows(values_sheet, styles_sheet, mapping, core_indices):
     extracted_rows = []
     uncached_formulas = 0
 
-    for row_index in range(2, max(values_sheet.max_row, styles_sheet.max_row) + 1):
+    source_cols = {source_col for _, source_col in mapping if source_col is not None}
+    candidate_rows = sorted(
+        {
+            row_idx
+            for (row_idx, col_idx), cell in values_sheet._cells.items()
+            if row_idx >= 2 and col_idx in source_cols and cell.value not in (None, "")
+        }
+        | {
+            row_idx
+            for (row_idx, col_idx), cell in styles_sheet._cells.items()
+            if row_idx >= 2 and col_idx in source_cols and cell.value not in (None, "")
+        }
+    )
+
+    for row_index in candidate_rows:
         row_values = []
         row_cells = []
         row_uncached = 0
@@ -278,9 +292,10 @@ def extract_sheet_rows(values_sheet, styles_sheet, mapping, core_indices):
                 row_cells.append((target_col, None, None))
                 continue
 
-            value = values_sheet.cell(row_index, source_col).value
-            style_cell = styles_sheet.cell(row_index, source_col)
-            raw_value = style_cell.value
+            value_cell = values_sheet._cells.get((row_index, source_col))
+            value = value_cell.value if value_cell is not None else None
+            style_cell = styles_sheet._cells.get((row_index, source_col))
+            raw_value = style_cell.value if style_cell is not None else None
 
             if isinstance(raw_value, str) and raw_value.startswith("=") and value is None:
                 row_uncached += 1
