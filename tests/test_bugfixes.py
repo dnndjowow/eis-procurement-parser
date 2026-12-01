@@ -598,7 +598,9 @@ class EisAndFasFixesTests(unittest.TestCase):
         fake_response.url = "https://zakupki.gov.ru/card"
         fake_response.raise_for_status.return_value = None
 
-        with mock.patch.object(eis.requests, "get", return_value=fake_response):
+        fake_session = mock.Mock()
+        fake_session.get.return_value = fake_response
+        with mock.patch.object(eis, "get_eis_session", return_value=fake_session):
             result = eis.parse_eis_page("https://zakupki.gov.ru/card", raise_on_error=True)
 
         self.assertEqual(result["eis"]["Номер контракта"], "ГК-42")
@@ -610,12 +612,14 @@ class EisAndFasFixesTests(unittest.TestCase):
         fake_response.text = html
         fake_response.url = "https://zakupki.gov.ru/card"
         fake_response.raise_for_status.return_value = None
+        fake_session = mock.Mock()
+        fake_session.get.return_value = fake_response
 
         with tempfile.TemporaryDirectory() as directory:
             old_cwd = os.getcwd()
             os.chdir(directory)
             try:
-                with mock.patch.object(eis.requests, "get", return_value=fake_response):
+                with mock.patch.object(eis, "get_eis_session", return_value=fake_session):
                     result = eis.parse_eis_page("https://zakupki.gov.ru/card", path_json="bare.json")
                 self.assertEqual(result["eis"]["Дата заключения контракта"], "Не найдено")
                 self.assertTrue((Path(directory) / "bare.json").exists())
@@ -623,14 +627,16 @@ class EisAndFasFixesTests(unittest.TestCase):
                 os.chdir(old_cwd)
 
     def test_fetch_eis_data_preserves_original_network_exception(self):
+        fake_session = mock.Mock()
+        fake_session.get.side_effect = requests.exceptions.Timeout("timed out")
         with mock.patch.object(
             eis,
             "find_contract_urls_by_notice_number",
             return_value=["https://zakupki.gov.ru/card"],
         ), mock.patch.object(
-            eis.requests,
-            "get",
-            side_effect=requests.exceptions.Timeout("timed out"),
+            eis,
+            "get_eis_session",
+            return_value=fake_session,
         ):
             with self.assertRaises(requests.exceptions.Timeout) as ctx:
                 eis_client.fetch_eis_data("0873400003926000111", attempts=1)

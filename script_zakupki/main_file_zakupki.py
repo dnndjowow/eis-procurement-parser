@@ -393,6 +393,10 @@ def run_main(
     output_dir = Path(output_dir)
     template_path = Path(template_path)
 
+    if not template_path.exists():
+        print(f"ERR: не найден шаблон закупок: {template_path}")
+        return None
+
     word_files = collect_word_files(input_dir, word_paths)
     if not word_files:
         print(f"ERR: Word-файлы закупок не найдены: {input_dir}")

@@ -188,6 +188,8 @@ def fetch_soup(url):
 
 
 def is_retryable_eis_error(error):
+    if isinstance(error, requests.exceptions.SSLError):
+        return False
     if isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
         return True
     if isinstance(error, requests.exceptions.HTTPError):

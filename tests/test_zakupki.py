@@ -394,6 +394,25 @@ class ZakupkiPipelineAndExcelTests(unittest.TestCase):
                 for sel in sv.findall("s:selection", ns):
                     self.assertNotIn("pane", sel.attrib)
 
+    def test_run_main_fails_fast_when_template_missing(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            input_dir = root / "input"
+            output_dir = root / "output"
+            input_dir.mkdir()
+            output_dir.mkdir()
+            (input_dir / "sample.docx").write_text("dummy", encoding="utf-8")
+
+            with mock.patch.object(main_file_zakupki, "parse_purchase_word") as parse_mock:
+                saved = main_file_zakupki.run_main(
+                    input_dir=input_dir,
+                    output_dir=output_dir,
+                    template_path=root / "missing_template.xlsx",
+                )
+
+            self.assertIsNone(saved)
+            parse_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

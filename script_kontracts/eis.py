@@ -13,7 +13,15 @@ from settings import (
     EIS_RATE_LIMIT_REQUESTS,
 )
 
+_EIS_SESSION = None
 _EIS_REQUEST_COUNT = 0
+
+
+def get_eis_session():
+    global _EIS_SESSION
+    if _EIS_SESSION is None:
+        _EIS_SESSION = requests.Session()
+    return _EIS_SESSION
 
 
 def reset_eis_rate_limit():
@@ -123,7 +131,7 @@ def find_contract_urls_by_notice_number(notice_number, headers=None):
     )
 
     apply_eis_rate_limit()
-    response = requests.get(search_url, headers=headers, timeout=30, verify=get_eis_verify())
+    response = get_eis_session().get(search_url, headers=headers, timeout=30, verify=get_eis_verify())
     response.raise_for_status()
     response.encoding = 'utf-8'
 
@@ -193,7 +201,7 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
     try:
         # Отправляем GET-запрос к сайту
         apply_eis_rate_limit()
-        response = requests.get(url, headers=headers, timeout=30, verify=get_eis_verify())
+        response = get_eis_session().get(url, headers=headers, timeout=30, verify=get_eis_verify())
         response.raise_for_status()
         
         response.encoding = 'utf-8'
