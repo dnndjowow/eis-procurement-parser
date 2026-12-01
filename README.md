@@ -14,9 +14,6 @@ python -m pip install -r requirements.txt
 
 В Windows активируйте окружение командой `venv\Scripts\activate`.
 
-Для экспериментов с моделями через OpenRouter скопируйте `.env.example` в `.env`
-и задайте `OPENROUTER_API_KEY`. Обычному парсеру ЕИС этот ключ не требуется.
-
 В `certs/eis_cacert.pem` находится набор публичных сертификатов для HTTPS.
 В `templates/` лежат чистые пустые Excel-шаблоны (только шапки и стили, без рабочих данных).
 
@@ -116,5 +113,4 @@ beautifulsoup4
 openpyxl
 python-docx
 lxml
-python-dotenv
 ```

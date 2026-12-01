@@ -42,10 +42,6 @@ Thumbs.db
 /output/*
 !/output/.gitkeep
 /reports/*
-/test_ai_contracts/*
-!/test_ai_contracts/.gitkeep
-/tests/gold/*
-!/tests/gold/.gitkeep
 
 # Documents, exports, archives and logs copied outside working directories
 *.docx
