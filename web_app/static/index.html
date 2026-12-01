@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ЕИС Отчётность — Локальный сервис</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="page-bg"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <line x1="8" y1="13" x2="16" y2="13"/>
+            <line x1="8" y1="17" x2="13" y2="17"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">ЕИС Отчётность</div>
+          <div class="brand-sub">Автоматическое формирование Excel-отчётов</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="status-pill" id="server-status">
+          <span class="status-dot"></span>
+          <span>Сервер активен</span>
+        </span>
+        <button type="button" class="btn btn-ghost" id="history-toggle-btn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <polyline points="12 6 12 12 16 14"/>
+          </svg>
+          <span>История</span>
+          <span class="count-badge" id="history-count">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Step 1: Mode Selection -->
+    <section class="section">
+      <div class="section-head">
+        <span class="step-badge">1</span>
+        <h2>Выберите задачу</h2>
+      </div>
+
+      <div class="mode-grid" id="mode-grid">
+        <button type="button" class="mode-card active" data-mode="kontracts">
+          <div class="mode-icon mode-icon-blue">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+              <polyline points="14 2 14 8 20 8"/>
+              <path d="M9 15l2 2 4-4"/>
+            </svg>
+          </div>
+          <div class="mode-title">Контракты</div>
+          <div class="mode-desc">Годовые листы, Журнал регистр, исп_по_мес и МЗ №543</div>
+        </button>
+
+        <button type="button" class="mode-card" data-mode="zakupki">
+          <div class="mode-icon mode-icon-indigo">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="2"/>
+              <line x1="7" y1="9" x2="17" y2="9"/>
+              <line x1="7" y1="13" x2="14" y2="13"/>
+              <line x1="7" y1="17" x2="11" y2="17"/>
+            </svg>
+          </div>
+          <div class="mode-title">Закупки</div>
+          <div class="mode-desc">Выгрузка данных из ЕИС и Word по годам поставки</div>
+        </button>
+
+        <button type="button" class="mode-card" data-mode="weekly_report">
+          <div class="mode-icon mode-icon-teal">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="20" x2="18" y2="10"/>
+              <line x1="12" y1="20" x2="12" y2="4"/>
+              <line x1="6" y1="20" x2="6" y2="14"/>
+            </svg>
+          </div>
+          <div class="mode-title">Еженедельный отчёт</div>
+          <div class="mode-desc">Разбивка «Публикации» на 13 листов по НПА без формул</div>
+        </button>
+      </div>
+
+      <div class="mode-hint" id="mode-hint">
+        Загрузите <strong>1 файл «Публикации» (.xlsx)</strong> и Word/ZIP-документы контрактов, протоколов и решений ФАС.
+      </div>
+    </section>
+
+    <!-- Step 2: File Upload -->
+    <section class="section card">
+      <div class="section-head">
+        <span class="step-badge">2</span>
+        <h2>Загрузите файлы</h2>
+      </div>
+
+      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Выбрать или перетащить файлы">
+        <input type="file" id="file-input" multiple accept=".docx,.xlsx,.xls,.zip" hidden />
+        <div class="dropzone-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="dropzone-title">Перетащите файлы сюда или нажмите для выбора</div>
+        <div class="dropzone-sub">Поддерживаются .docx, .xlsx, .zip — можно выбрать сразу всю пачку</div>
+      </div>
+
+      <div class="file-list-wrap hidden" id="file-list-wrap">
+        <div class="file-list-header">
+          <span id="file-summary">Выбрано файлов: 0</span>
+          <button type="button" class="link-btn" id="clear-files-btn">Очистить список</button>
+        </div>
+        <div class="file-chips" id="file-chips"></div>
+      </div>
+
+      <div class="error-banner hidden" id="upload-error"></div>
+
+      <div class="action-bar">
+        <div class="action-note">Исходные файлы на вашем компьютере не изменяются</div>
+        <button type="button" class="btn btn-primary btn-lg" id="run-btn" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          <span>Запустить обработку</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Step 3: Progress & Results -->
+    <section class="section card hidden" id="result-section">
+      <div class="section-head">
+        <span class="step-badge" id="result-step-badge">3</span>
+        <h2 id="result-title">Выполнение обработки</h2>
+      </div>
+
+      <div id="progress-block">
+        <div class="progress-status-row">
+          <span id="progress-text">Подготовка задачи…</span>
+          <span class="progress-meta" id="progress-meta"></span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-bar indeterminate" id="progress-bar"></div>
+        </div>
+      </div>
+
+      <div class="result-banner hidden" id="result-banner">
+        <div class="result-banner-info">
+          <div class="result-banner-title" id="result-banner-title">Обработка завершена</div>
+          <div class="result-banner-sub" id="result-banner-sub"></div>
+        </div>
+        <div class="result-downloads">
+          <a class="btn btn-success hidden" id="download-excel-btn" href="#" download>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>Скачать Excel</span>
+          </a>
+          <a class="btn btn-outline hidden" id="download-report-btn" href="#" download>
+            <span>Отчёт (.txt)</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="stats-row hidden" id="stats-row">
+        <div class="stat-box">
+          <div class="stat-value" id="stat-files">0</div>
+          <div class="stat-label">Входных файлов</div>
+        </div>
+        <div class="stat-box stat-box-warn">
+          <div class="stat-value" id="stat-warnings">0</div>
+          <div class="stat-label">Предупреждений</div>
+        </div>
+        <div class="stat-box stat-box-err">
+          <div class="stat-value" id="stat-errors">0</div>
+          <div class="stat-label">Ошибок</div>
+        </div>
+      </div>
+
+      <div class="warnings-box hidden" id="warnings-box">
+        <div class="warnings-title">На что обратить внимание</div>
+        <ul class="warnings-list" id="warnings-list"></ul>
+      </div>
+
+      <details class="log-details" id="log-details">
+        <summary class="log-summary">
+          <span>Подробный журнал выполнения</span>
+          <span class="log-count" id="log-count">0 строк</span>
+        </summary>
+        <div class="log-console" id="log-console"></div>
+      </details>
+    </section>
+  </main>
+
+  <!-- History Drawer -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="history-drawer" aria-label="История запусков">
+    <div class="drawer-header">
+      <h3>История запусков</h3>
+      <button type="button" class="icon-btn" id="drawer-close-btn" aria-label="Закрыть">✕</button>
+    </div>
+    <div class="drawer-body" id="history-list">
+      <div class="empty-history">Запусков пока нет</div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

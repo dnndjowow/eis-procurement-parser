@@ -41,6 +41,8 @@ Thumbs.db
 !/input/.gitkeep
 /output/*
 !/output/.gitkeep
+/runs/*
+!/runs/.gitkeep
 /reports/*
 
 # Documents, exports, archives and logs copied outside working directories
