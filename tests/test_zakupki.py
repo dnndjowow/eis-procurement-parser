@@ -107,6 +107,22 @@ class ZakupkiEisClientTests(unittest.TestCase):
         self.assertEqual(fake_session.get.call_count, 2)
         sleep_mock.assert_called_once()
 
+    def test_fetch_response_rate_limit_pauses_every_20_requests(self):
+        fake_session = mock.Mock()
+        fake_session.get.return_value = FakeResponse(status_code=200, text="ok", url="https://example.test/ok")
+        zakupki_eis.reset_eis_rate_limit()
+
+        with (
+            mock.patch.object(zakupki_eis, "get_eis_session", return_value=fake_session),
+            mock.patch.object(zakupki_eis.time, "sleep") as sleep_mock,
+        ):
+            for _ in range(41):
+                zakupki_eis.fetch_response("https://example.test/ok", attempts=1)
+
+        zakupki_eis.reset_eis_rate_limit()
+        self.assertEqual(fake_session.get.call_count, 41)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(3), mock.call(3)])
+
     def test_extract_notices_from_search_html_prefers_entry_blocks(self):
         html = """
         <html><body>

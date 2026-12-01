@@ -6,7 +6,14 @@ import requests
 from bs4 import BeautifulSoup
 
 from .common import normalize_text, parse_date, parse_number
-from .settings import EIS_CA_BUNDLE, EIS_HEADERS, EIS_RETRY_ATTEMPTS, EIS_RETRY_DELAY_SECONDS
+from .settings import (
+    EIS_CA_BUNDLE,
+    EIS_HEADERS,
+    EIS_RATE_LIMIT_PAUSE_SECONDS,
+    EIS_RATE_LIMIT_REQUESTS,
+    EIS_RETRY_ATTEMPTS,
+    EIS_RETRY_DELAY_SECONDS,
+)
 
 
 BASE_URL = "https://zakupki.gov.ru"
@@ -18,6 +25,7 @@ NORMATIVE_ACT_STOP_WORDS = {
 }
 
 _EIS_SESSION = None
+_EIS_REQUEST_COUNT = 0
 
 
 def get_eis_session():
@@ -25,6 +33,26 @@ def get_eis_session():
     if _EIS_SESSION is None:
         _EIS_SESSION = requests.Session()
     return _EIS_SESSION
+
+
+def reset_eis_rate_limit():
+    global _EIS_REQUEST_COUNT
+    _EIS_REQUEST_COUNT = 0
+
+
+def apply_eis_rate_limit():
+    global _EIS_REQUEST_COUNT
+    if (
+        EIS_RATE_LIMIT_REQUESTS > 0
+        and _EIS_REQUEST_COUNT > 0
+        and _EIS_REQUEST_COUNT % EIS_RATE_LIMIT_REQUESTS == 0
+    ):
+        print(
+            f"INFO ЕИС: выполнено {_EIS_REQUEST_COUNT} запросов, "
+            f"пауза {EIS_RATE_LIMIT_PAUSE_SECONDS} сек..."
+        )
+        time.sleep(EIS_RATE_LIMIT_PAUSE_SECONDS)
+    _EIS_REQUEST_COUNT += 1
 
 
 ADULT_KBK_CODES = {
@@ -165,6 +193,7 @@ def fetch_response(url, attempts=EIS_RETRY_ATTEMPTS):
 
     for attempt in range(1, attempts + 1):
         try:
+            apply_eis_rate_limit()
             response = session.get(
                 url,
                 headers=EIS_HEADERS,

@@ -4,9 +4,36 @@ import json
 import re
 import sys
 import os
+import time
 from urllib.parse import urljoin
 
-from settings import EIS_CA_BUNDLE
+from settings import (
+    EIS_CA_BUNDLE,
+    EIS_RATE_LIMIT_PAUSE_SECONDS,
+    EIS_RATE_LIMIT_REQUESTS,
+)
+
+_EIS_REQUEST_COUNT = 0
+
+
+def reset_eis_rate_limit():
+    global _EIS_REQUEST_COUNT
+    _EIS_REQUEST_COUNT = 0
+
+
+def apply_eis_rate_limit():
+    global _EIS_REQUEST_COUNT
+    if (
+        EIS_RATE_LIMIT_REQUESTS > 0
+        and _EIS_REQUEST_COUNT > 0
+        and _EIS_REQUEST_COUNT % EIS_RATE_LIMIT_REQUESTS == 0
+    ):
+        print(
+            f"INFO ЕИС: выполнено {_EIS_REQUEST_COUNT} запросов, "
+            f"пауза {EIS_RATE_LIMIT_PAUSE_SECONDS} сек..."
+        )
+        time.sleep(EIS_RATE_LIMIT_PAUSE_SECONDS)
+    _EIS_REQUEST_COUNT += 1
 
 DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -95,6 +122,7 @@ def find_contract_urls_by_notice_number(notice_number, headers=None):
         + '&sortDirection=false&recordsPerPage=_10&showLotsInfoHidden=false'
     )
 
+    apply_eis_rate_limit()
     response = requests.get(search_url, headers=headers, timeout=30, verify=get_eis_verify())
     response.raise_for_status()
     response.encoding = 'utf-8'
@@ -164,6 +192,7 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
     
     try:
         # Отправляем GET-запрос к сайту
+        apply_eis_rate_limit()
         response = requests.get(url, headers=headers, timeout=30, verify=get_eis_verify())
         response.raise_for_status()
         
