@@ -51,6 +51,8 @@ from public_sync import (
     find_input_excel_file,
 )
 from settings import (
+    ALL_STAGE_NAMES,
+    ALL_STAGE_SUFFIXES,
     BASE_DIR,
     FAS_PRICE_THRESHOLD,
     FULL_CONTRACT_PRICE_FIELD,
@@ -189,8 +191,8 @@ def preserve_full_contract_price(result):
 def collect_delivery_stages(result):
     stages = []
 
-    for stage in STAGE_NAMES:
-        suffix = STAGE_SUFFIXES[stage]
+    for stage in ALL_STAGE_NAMES:
+        suffix = ALL_STAGE_SUFFIXES[stage]
         quantity_field = f"Количество товара по {suffix}"
         delivery_field = f"Срок поставки по {suffix}"
         document_field = f"Срок предоставления документов по {suffix}"
@@ -389,6 +391,31 @@ def select_publication_targets(data, targets):
         target = targets[0]
         return [(target, dict(data))], warnings
 
+    stages = collect_delivery_stages(data)
+    undated_stages = [stage for stage in stages if stage["year"] is None]
+    include_undated = len(delivery_years) <= 1
+
+    if undated_stages and not include_undated:
+        original_total_quantity = sum(
+            stage["quantity"] for stage in stages if stage["quantity"] is not None
+        )
+        undated_quantity = sum(
+            stage["quantity"] for stage in undated_stages if stage["quantity"] is not None
+        )
+        stage_labels = ", ".join(f"{stage['stage']} этап" for stage in undated_stages)
+        details = []
+        if undated_quantity:
+            details.append(f"количество {format_report_value(undated_quantity)}")
+            contract_price = get_number_value(data, "Цена контракта")
+            if contract_price is not None and original_total_quantity:
+                undated_amount = round((contract_price / original_total_quantity) * undated_quantity, 2)
+                details.append(f"сумма {format_report_value(undated_amount)} руб.")
+        details_suffix = f" ({', '.join(details)})" if details else ""
+        warnings.append(
+            f"многолетний контракт: этап без даты не распределен по годовым листам: "
+            f"{stage_labels}{details_suffix}"
+        )
+
     selected = []
     for delivery_year in delivery_years:
         year_targets = [
@@ -400,13 +427,17 @@ def select_publication_targets(data, targets):
             warnings.append(f"нет строки на листе {delivery_year} год")
             continue
 
-        year_data = build_year_publication_data(data, delivery_year)
+        year_data = build_year_publication_data(
+            data,
+            delivery_year,
+            include_undated=include_undated,
+        )
         selected.extend((target, year_data) for target in year_targets)
 
     return selected, warnings
 
 
-def build_year_publication_data(data, target_year):
+def build_year_publication_data(data, target_year, include_undated=True):
     year_data = dict(data)
     stages = collect_delivery_stages(data)
     if not stages:
@@ -415,7 +446,7 @@ def build_year_publication_data(data, target_year):
     selected_stages = [
         stage
         for stage in stages
-        if stage["year"] == target_year or stage["year"] is None
+        if stage["year"] == target_year or (include_undated and stage["year"] is None)
     ]
     if not selected_stages:
         return year_data
@@ -997,6 +1028,22 @@ def write_detailed_report(log_file, report_lines):
     log_file.flush()
 
 
+def validate_output_directory(input_dir, output_dir, source_excel_path=None):
+    from pathlib import Path
+
+    output_resolved = Path(output_dir).resolve()
+    protected_paths = [Path(input_dir).resolve()]
+    if source_excel_path is not None:
+        protected_paths.append(Path(source_excel_path).resolve())
+
+    for protected in protected_paths:
+        if output_resolved == protected or output_resolved in protected.parents:
+            raise ValueError(
+                f"выходная папка ({output_resolved}) совпадает со входной ({protected}) "
+                "или содержит её; очистка отменена для сохранности исходных файлов"
+            )
+
+
 def clear_output_directory(output_dir):
     import shutil
     from pathlib import Path
@@ -1019,6 +1066,7 @@ def main(
     source_excel_path=None,
     write_enabled=True,
 ):
+    validate_output_directory(input_dir, output_dir, source_excel_path=source_excel_path)
     clear_output_directory(output_dir)
     timestamp = make_run_timestamp()
     log_path = create_log_path(output_dir, prefix='kontracts', timestamp=timestamp)

@@ -1,0 +1,220 @@
+from datetime import date
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from docx import Document
+from openpyxl import Workbook
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+KONTRACTS_DIR = ROOT_DIR / "script_kontracts"
+if str(KONTRACTS_DIR) not in sys.path:
+    sys.path.insert(0, str(KONTRACTS_DIR))
+
+import document_search
+from docx_parser import delivery as contract_delivery
+import main_file_kontract
+import mz543_report
+from script_weekly_report import main_file_report
+from script_zakupki import eis_client as zakupki_eis
+from script_zakupki import excel_writer as zakupki_excel
+from script_zakupki import main_file_zakupki
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, text="", url=""):
+        self.status_code = status_code
+        self.text = text
+        self.url = url
+        self.encoding = "utf-8"
+
+    def raise_for_status(self):
+        return None
+
+
+class CodeReviewRegressionTests(unittest.TestCase):
+    # Issue 1: output directory guard across all 3 modes
+    def test_output_cleanup_refuses_same_or_parent_of_input_and_preserves_files(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            nested_input = root / "nested_input"
+            nested_input.mkdir()
+            sentinel = nested_input / "important.docx"
+            sentinel.write_text("keep", encoding="utf-8")
+
+            for mode_main in (
+                main_file_kontract.main,
+                main_file_zakupki.main,
+                main_file_report.main,
+            ):
+                with self.assertRaises(ValueError):
+                    mode_main(input_dir=nested_input, output_dir=nested_input)
+                with self.assertRaises(ValueError):
+                    mode_main(input_dir=nested_input, output_dir=root)
+                self.assertTrue(sentinel.exists(), f"{mode_main} deleted input file!")
+
+    # Issue 2: undated stage is NOT duplicated across years in multi-year contract
+    def test_multiyear_contract_does_not_duplicate_undated_stage(self):
+        wb = Workbook()
+        ws2026 = wb.active
+        ws2026.title = "2026 год"
+        ws2027 = wb.create_sheet("2027 год")
+
+        targets = [
+            main_file_kontract.NoticeTarget(sheet=ws2026, values_sheet=ws2026, row=2),
+            main_file_kontract.NoticeTarget(sheet=ws2027, values_sheet=ws2027, row=2),
+        ]
+        data = {
+            "Цена контракта": 300,
+            "Общее количество товара": 30,
+            "Количество товара по I этапу": 10,
+            "Срок поставки по I этапу": date(2026, 6, 1),
+            "Количество товара по II этапу": 10,
+            "Срок поставки по II этапу": date(2027, 6, 1),
+            "Количество товара по III этапу": 10,
+            "Срок поставки по III этапу": "",
+        }
+        selected, warnings = main_file_kontract.select_publication_targets(data, targets)
+        self.assertEqual(len(selected), 2)
+
+        by_year = {target.sheet.title: year_data for target, year_data in selected}
+        self.assertEqual(by_year["2026 год"]["Общее количество товара"], 10)
+        self.assertEqual(by_year["2026 год"]["Цена контракта"], 100)
+        self.assertEqual(by_year["2027 год"]["Общее количество товара"], 10)
+        self.assertEqual(by_year["2027 год"]["Цена контракта"], 100)
+        self.assertTrue(any("III этап" in w and "количество 10" in w and "100" in w for w in warnings), warnings)
+
+    # Issue 3 & Issue 7 (part 2): contract delivery parser fractional qty, footnotes, stages VI-IX
+    def test_contract_delivery_parser_quantities_footnotes_and_stage_six(self):
+        self.assertEqual(contract_delivery.parse_stage_quantity("1,125"), 1.125)
+        self.assertEqual(contract_delivery.parse_stage_quantity("0,125"), 0.125)
+        self.assertEqual(contract_delivery.parse_stage_quantity("500 (сноска 1)"), 500)
+        self.assertEqual(contract_delivery.parse_stage_quantity("1 000 (прил. 2)"), 1000)
+        self.assertEqual(contract_delivery.parse_stage_quantity("977 2451"), 977245)
+        self.assertEqual(contract_delivery.parse_stage_quantity("100 000 (50 000 уп.)"), 50000)
+
+        self.assertEqual(contract_delivery.parse_stage("VI этап"), "VI")
+        self.assertEqual(contract_delivery.parse_stage("шестой этап"), "VI")
+        self.assertEqual(contract_delivery.parse_stage("IX этап"), "IX")
+
+        doc = Document()
+        table = doc.add_table(rows=3, cols=3)
+        for i, h in enumerate(["Этап", "Срок поставки", "Количество"]):
+            table.rows[0].cells[i].text = h
+        for i, val in enumerate(["I этап", "01.03.2027", "1,125"]):
+            table.rows[1].cells[i].text = val
+        for i, val in enumerate(["VI этап", "01.10.2027", "500 (сноска 1)"]):
+            table.rows[2].cells[i].text = val
+
+        parsed = contract_delivery.parse_delivery_stage_table(doc)
+        self.assertEqual(parsed["Количество товара по I этапу"], 1.125)
+        self.assertEqual(parsed["Количество товара по VI этапу"], 500)
+        self.assertEqual(parsed["Срок поставки по VI этапу"], date(2027, 10, 1))
+        self.assertEqual(parsed["Общее количество товара"], 501.125)
+
+    # Issue 4: 1 financing year + 2 delivery years must use W (not zero X)
+    def test_single_financing_year_two_delivery_years_avoids_div_zero(self):
+        wb = Workbook()
+        ws2026 = wb.active
+        ws2026.title = "2026 год"
+        ws2027 = wb.create_sheet("2027 год")
+
+        base = {
+            "D": "0873400003926001234",
+            "B": "2026-2027",
+            "W": 300,
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "_financing_years": [2026],
+            "_append_row": True,
+        }
+        d26 = dict(base, _sheet_year=2026)
+        d27 = dict(base, _sheet_year=2027)
+
+        r26 = zakupki_excel.write_purchase_row(ws2026, d26, apply_changes=True)
+        r27 = zakupki_excel.write_purchase_row(ws2027, d27, apply_changes=True)
+
+        self.assertEqual(ws2026[f"AA{r26.row}"].value, f"=((W{r26.row}-AC{r26.row})/W{r26.row})*100")
+        self.assertEqual(ws2027[f"AA{r27.row}"].value, f"=((W{r27.row}-AC{r27.row})/W{r27.row})*100")
+        self.assertEqual(main_file_zakupki.get_target_year_nmc_column(d26, 2026), "W")
+
+    # Issue 5: EIS maintenance page (HTTP 200 without card data) must raise ValueError
+    def test_fetch_purchase_data_rejects_maintenance_page(self):
+        notice = "0873400003926001234"
+        maintenance_html = "<html><body><h1>Технические работы</h1></body></html>"
+        url = f"{zakupki_eis.BASE_URL}/epz/order/notice/ea20/view/common-info.html?regNumber={notice}"
+
+        with mock.patch.object(
+            zakupki_eis,
+            "fetch_response",
+            return_value=FakeResponse(status_code=200, text=maintenance_html, url=url),
+        ):
+            with self.assertRaisesRegex(ValueError, "без данных карточки закупки"):
+                zakupki_eis.fetch_purchase_data(notice)
+
+    # Issue 6 & Issue 7 (part 1): МЗ №543 uses manual date placeholder (no week warnings) & keeps stage columns aligned
+    def test_mz543_uses_manual_date_placeholder_and_preserves_stage_column_positions(self):
+        wb_pub = Workbook()
+        pub = wb_pub.active
+        pub["A1"] = mz543_report.NPA_HEADER
+        pub["B1"] = mz543_report.MNN_HEADER
+        pub["A2"] = "545"
+        pub["B2"] = "Тестовый препарат"
+
+        data_shifted = {
+            "Номер контракта": "0873400003926001001-0001",
+            "Дата заключения контракта": "15.11.2026",
+            "Цена контракта": 100,
+            "Срок поставки по II этапу": "01.06.2027",
+            "Срок поставки по VI этапу": "01.10.2027",
+        }
+        entry_old = mz543_report.build_mz543_entry(pub, 2, data_shifted)
+        entry_new = mz543_report.Mz543Entry(
+            program_key="545",
+            program_label="ПП РФ №545",
+            contract_number="0873400003926001002-0001",
+            contract_date=date(2026, 11, 25),
+            price=200,
+        )
+
+        out_wb = Workbook()
+        res = mz543_report.write_mz543_report(out_wb, [entry_old, entry_new])
+        ws = out_wb[mz543_report.MZ543_SHEET_NAME]
+
+        # Both contracts kept in table, placeholder dates in A1, no week warnings
+        self.assertEqual(res.entries_count, 2)
+        self.assertEqual(res.warnings, [])
+        self.assertEqual(ws["A1"].value, mz543_report.MZ543_TITLE_PLACEHOLDER)
+
+        # Stage I (col H) stays empty; Stage II lands in col I; Stage VI lands in col M!
+        self.assertIsNone(ws["H3"].value)
+        self.assertEqual(ws["I3"].value, date(2027, 6, 1))
+        self.assertEqual(ws["M3"].value, date(2027, 10, 1))
+
+    # Issue 8: filename-matched protocol without "протокол" in filename is reclassified by content
+    def test_document_search_reclassifies_protocol_matched_by_notice_filename(self):
+        notice = "0873400003926001999"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            folder = Path(tmp_dir)
+            contract_path = folder / f"Контракт {notice}.docx"
+            protocol_path = folder / f"Итоги {notice}.docx"
+
+            doc_c = Document()
+            doc_c.add_paragraph(f"Государственный контракт № {notice}-0001")
+            doc_c.save(contract_path)
+
+            doc_p = Document()
+            doc_p.add_paragraph(f"Протокол подведения итогов определения поставщика {notice}")
+            doc_p.save(protocol_path)
+
+            document_search.read_docx_text.cache_clear()
+            found_protocol, found_contract = document_search.find_document_pair(notice, folder)
+            self.assertEqual(found_protocol, protocol_path)
+            self.assertEqual(found_contract, contract_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

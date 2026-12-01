@@ -345,12 +345,16 @@ def is_multiyear_data(data):
 def resolve_current_year_nmc_column(sheet, data):
     target_year = data.get("_sheet_year") or get_sheet_year(sheet)
     years = get_financing_years(data)
-    year_columns = ["X", "Y", "Z"]
+    if len(years) <= 1:
+        return "W"
 
+    year_columns = ["X", "Y", "Z"]
     if target_year in years:
         year_index = years.index(target_year)
         if year_index < len(year_columns):
-            return year_columns[year_index]
+            column = year_columns[year_index]
+            if data.get(column):
+                return column
 
     return "W"
 

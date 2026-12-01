@@ -22,6 +22,20 @@ class TeeOutput:
             stream.flush()
 
 
+def validate_output_directory(input_dir, output_dir, source_excel_path=None):
+    output_resolved = Path(output_dir).resolve()
+    protected_paths = [Path(input_dir).resolve()]
+    if source_excel_path is not None:
+        protected_paths.append(Path(source_excel_path).resolve())
+
+    for protected in protected_paths:
+        if output_resolved == protected or output_resolved in protected.parents:
+            raise ValueError(
+                f"выходная папка ({output_resolved}) совпадает со входной ({protected}) "
+                "или содержит её; очистка отменена для сохранности исходных файлов"
+            )
+
+
 def clear_output_directory(output_dir):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -51,6 +65,7 @@ def main(
 ):
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
+    validate_output_directory(input_dir, output_dir, source_excel_path=source_excel_path)
     clear_output_directory(output_dir)
 
     today = report_date or date.today()

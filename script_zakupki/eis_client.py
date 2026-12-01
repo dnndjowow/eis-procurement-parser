@@ -113,6 +113,9 @@ def extract_notices_from_search_html(html):
     return notices
 
 
+CARD_REQUIRED_ANY_FIELDS = ("V", "W", "C", "E", "G", "H")
+
+
 def fetch_purchase_data(notice_number):
     response = None
     last_error = None
@@ -134,12 +137,19 @@ def fetch_purchase_data(notice_number):
 
     response.encoding = "utf-8"
     common_soup = BeautifulSoup(response.text, "html.parser")
+    parsed_info = parse_common_info(common_soup)
+
+    if not any(parsed_info.get(field) not in (None, "") for field in CARD_REQUIRED_ANY_FIELDS):
+        raise ValueError(
+            f"ЕИС: получена страница без данных карточки закупки {notice_number} "
+            "(возможны технические работы или блокировка)"
+        )
 
     final_url = getattr(response, "url", None) or requested_url
     data = {}
     data["D"] = notice_number
     data["R"] = final_url
-    data.update(parse_common_info(common_soup))
+    data.update(parsed_info)
     if data.get("P"):
         data["P"] = enrich_normative_act(
             data["P"],

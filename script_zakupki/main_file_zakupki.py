@@ -563,14 +563,30 @@ def is_multiyear_purchase(data):
 def get_target_year_nmc_column(data, target_year=None):
     target_year = target_year or TARGET_YEAR
     years = get_financing_years(data)
-    year_columns = ["X", "Y", "Z"]
+    if len(years) <= 1:
+        return "W"
 
+    year_columns = ["X", "Y", "Z"]
     if target_year in years:
         index = years.index(target_year)
         if index < len(year_columns):
             return year_columns[index]
 
     return "W"
+
+
+def validate_output_directory(input_dir, output_dir, word_paths=None):
+    output_resolved = Path(output_dir).resolve()
+    protected_paths = [Path(input_dir).resolve()]
+    for word_path in word_paths or []:
+        protected_paths.append(Path(word_path).resolve())
+
+    for protected in protected_paths:
+        if output_resolved == protected or output_resolved in protected.parents:
+            raise ValueError(
+                f"выходная папка ({output_resolved}) совпадает со входной ({protected}) "
+                "или содержит её; очистка отменена для сохранности исходных файлов"
+            )
 
 
 def clear_output_directory(output_dir):
@@ -594,6 +610,7 @@ def main(
     word_paths=None,
     write_enabled=True,
 ):
+    validate_output_directory(input_dir, output_dir, word_paths=word_paths)
     clear_output_directory(output_dir)
     timestamp = make_run_timestamp()
     log_path = create_log_path(output_dir, prefix="zakupki", timestamp=timestamp)

@@ -1,9 +1,7 @@
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
 import re
 
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.views import Selection
 
 from excel_layout import MZ543_SHEET_NAME
@@ -141,9 +139,13 @@ class Mz543Entry:
 class Mz543ReportResult:
     sheet_name: str
     entries_count: int
-    week_start: date
-    week_end: date
     warnings: list[str] = field(default_factory=list)
+
+
+MZ543_TITLE_PLACEHOLDER = (
+    "Еженедельный отчет по количеству заключенных государственных контрактов "
+    "с __.__.____ по __.__.____"
+)
 
 
 def classify_mz543_program(npa_value, eis_url=None):
@@ -171,22 +173,6 @@ def classify_mz543_program(npa_value, eis_url=None):
 
     fallback_label = raw_text or "Прочие"
     return "other", fallback_label, is_zk
-
-
-def resolve_reporting_week(contract_dates=None, today=None):
-    valid_dates = []
-    for item in contract_dates or []:
-        if isinstance(item, datetime):
-            valid_dates.append(item.date())
-        elif isinstance(item, date):
-            valid_dates.append(item)
-
-    reference_date = max(valid_dates) if valid_dates else (today or date.today())
-    # Reporting week runs Friday (weekday=4) through Thursday (weekday=3).
-    days_since_friday = (reference_date.weekday() - 4) % 7
-    week_start = reference_date - timedelta(days=days_since_friday)
-    week_end = week_start + timedelta(days=6)
-    return week_start, week_end
 
 
 def _safe_get_public_value(public_sheet, row, header, public_values_sheet=None):
@@ -247,9 +233,14 @@ def _extract_stage_dates(data):
         field_name = f"Срок поставки по {stage} этапу"
         raw = data.get(field_name)
         if raw in (None, ""):
+            stage_dates.append(None)
             continue
         parsed = get_date_value({field_name: raw}, field_name)
         stage_dates.append(parsed if parsed is not None else raw)
+
+    while stage_dates and stage_dates[-1] is None:
+        stage_dates.pop()
+
     return stage_dates[: len(STAGE_COLUMN_HEADERS)]
 
 
@@ -348,7 +339,7 @@ def _style_subtotal_row(sheet, row_index, is_grand_total=False):
             cell.number_format = DATE_CELL_FORMAT
 
 
-def write_mz543_report(workbook, entries, today=None, sheet_name=MZ543_SHEET_NAME):
+def write_mz543_report(workbook, entries, sheet_name=MZ543_SHEET_NAME):
     if sheet_name in workbook.sheetnames:
         target_index = workbook.sheetnames.index(sheet_name)
         del workbook[sheet_name]
@@ -356,19 +347,11 @@ def write_mz543_report(workbook, entries, today=None, sheet_name=MZ543_SHEET_NAM
     else:
         sheet = workbook.create_sheet(title=sheet_name)
 
-    week_start, week_end = resolve_reporting_week(
-        contract_dates=[entry.contract_date for entry in entries],
-        today=today,
-    )
-
     # Row 1: merged titles
     sheet.merge_cells("A1:G1")
     sheet.merge_cells("H1:P1")
     title_cell = sheet["A1"]
-    title_cell.value = (
-        "Еженедельный отчет по количеству заключенных государственных контрактов "
-        f"с {week_start.strftime('%d.%m.%Y')} по {week_end.strftime('%d.%m.%Y')}"
-    )
+    title_cell.value = MZ543_TITLE_PLACEHOLDER
     title_cell.font = FONT_REGULAR
     title_cell.alignment = ALIGN_CENTER
 
@@ -461,7 +444,5 @@ def write_mz543_report(workbook, entries, today=None, sheet_name=MZ543_SHEET_NAM
     return Mz543ReportResult(
         sheet_name=sheet_name,
         entries_count=len(entries),
-        week_start=week_start,
-        week_end=week_end,
         warnings=warnings,
     )

@@ -13,7 +13,16 @@ STAGE_FIELD_SUFFIXES = {
     "III": "III этапу",
     "IV": "IV этапу",
     "V": "V этапу",
+    "VI": "VI этапу",
+    "VII": "VII этапу",
+    "VIII": "VIII этапу",
+    "IX": "IX этапу",
 }
+
+STAGE_TOKEN_PATTERN = (
+    r"viii|vii|vi|iv|ix|i{1,3}|v|[1-9]|"
+    r"перв\w*|втор\w*|трет\w*|четвер\w*|пят\w*|шест\w*|седьм\w*|восьм\w*|девят\w*"
+)
 
 MONTHS = {
     "января": 1,
@@ -45,33 +54,28 @@ def parse_stage(value: str) -> Optional[str]:
         "4": "IV",
         "v": "V",
         "5": "V",
+        "vi": "VI",
+        "6": "VI",
+        "vii": "VII",
+        "7": "VII",
+        "viii": "VIII",
+        "8": "VIII",
+        "ix": "IX",
+        "9": "IX",
     }
     if exact_value in standalone_stages:
         return standalone_stages[exact_value]
 
     match = re.search(
-        r'\b(i{1,3}|iv|v|1|2|3|4|5|перв\w*|втор\w*|трет\w*|четвер\w*|пят\w*)\s+этап',
+        rf'\b({STAGE_TOKEN_PATTERN})\s+этап',
         text,
     )
     if not match:
         return None
 
     token = match.group(1)
-    exact_stages = {
-        "i": "I",
-        "1": "I",
-        "ii": "II",
-        "2": "II",
-        "iii": "III",
-        "3": "III",
-        "iv": "IV",
-        "4": "IV",
-        "v": "V",
-        "5": "V",
-    }
-
-    if token in exact_stages:
-        return exact_stages[token]
+    if token in standalone_stages:
+        return standalone_stages[token]
 
     russian_prefixes = [
         ("перв", "I"),
@@ -79,6 +83,10 @@ def parse_stage(value: str) -> Optional[str]:
         ("трет", "III"),
         ("четвер", "IV"),
         ("пят", "V"),
+        ("шест", "VI"),
+        ("седьм", "VII"),
+        ("восьм", "VIII"),
+        ("девят", "IX"),
     ]
     for prefix, stage in russian_prefixes:
         if token.startswith(prefix):
@@ -104,6 +112,16 @@ def parse_number(value: str) -> Optional[Union[int, float]]:
     return number
 
 
+PARENTHESIZED_FOOTNOTE_RE = re.compile(
+    r"(?:сноск|прил\.?|приложен|пункт|\bп\.|табл\.?|примечан|\bст\.|№)",
+    flags=re.IGNORECASE,
+)
+PARENTHESIZED_QUANTITY_RE = re.compile(
+    r"^\d[\d\s\u202f.,]*(?:\s*[а-яa-z.]{1,12})?$",
+    flags=re.IGNORECASE,
+)
+
+
 def strip_quantity_footnote(value: str) -> str:
     text = normalize_text(value)
 
@@ -112,7 +130,10 @@ def strip_quantity_footnote(value: str) -> str:
     if re.fullmatch(r"\d{1,3}(?:\s\d{3})+\d", text):
         return text[:-1]
 
-    decimal_match = re.fullmatch(r"(\d[\d\s]*[,.]\d{2})\d", text)
+    # Для десятичных чисел отрезаем приклеенную сноску только если есть
+    # пробельное разделение тысяч ("12 345,671" -> "12 345,67"), чтобы не
+    # искажать валидные 3-значные дроби вроде "1,125" или "0,125".
+    decimal_match = re.fullmatch(r"(\d{1,3}(?:\s\d{3})+[,.]\d{2})\d", text)
     if decimal_match:
         return decimal_match.group(1)
 
@@ -126,7 +147,12 @@ def parse_stage_quantity(value: str) -> Optional[Union[int, float]]:
 
     parenthesized = re.findall(r"\(([^()]*)\)", text)
     for part in reversed(parenthesized):
-        quantity = parse_number(part)
+        part_text = normalize_text(part)
+        if not part_text or PARENTHESIZED_FOOTNOTE_RE.search(part_text):
+            continue
+        if not PARENTHESIZED_QUANTITY_RE.fullmatch(part_text):
+            continue
+        quantity = parse_number(part_text)
         if quantity is not None:
             return quantity
 
@@ -406,8 +432,7 @@ def is_document_deadline_text(text: str) -> bool:
 def parse_stage_deadlines(text: str) -> Dict[str, date]:
     deadlines = parse_date_before_stage_deadlines(text)
     stage_matches = list(re.finditer(
-        r'(?:по|для|за)?\s*'
-        r'(перв\w*|втор\w*|трет\w*|четвер\w*|пят\w*|i{1,3}|iv|v|1|2|3|4|5)\s+этап',
+        rf'(?:по|для|за)?\s*({STAGE_TOKEN_PATTERN})\s+этап',
         text,
         flags=re.IGNORECASE
     ))
@@ -434,9 +459,7 @@ def parse_date_before_stage_deadlines(text: str) -> Dict[str, date]:
     for parsed_date, _, date_end in parse_all_date_matches(text):
         tail = text[date_end:date_end + 100]
         match = re.match(
-            r'\s*(?:г\.)?\s*[-–—]\s*'
-            r'(?:по|для|за)?\s*'
-            r'(перв\w*|втор\w*|трет\w*|четвер\w*|пят\w*|i{1,3}|iv|v|1|2|3|4|5)\s+этап',
+            rf'\s*(?:г\.)?\s*[-–—]\s*(?:по|для|за)?\s*({STAGE_TOKEN_PATTERN})\s+этап',
             normalize_text(tail).lower(),
             flags=re.IGNORECASE,
         )

@@ -70,26 +70,6 @@ class Mz543ReportTests(unittest.TestCase):
             ("other", "9999", False),
         )
 
-    def test_resolve_reporting_week_friday_to_thursday(self):
-        # Matches real examples:
-        self.assertEqual(
-            mz543_report.resolve_reporting_week([date(2026, 11, 24), date(2026, 11, 25)]),
-            (date(2026, 11, 20), date(2026, 11, 26)),
-        )
-        self.assertEqual(
-            mz543_report.resolve_reporting_week([date(2026, 11, 13), date(2026, 11, 19)]),
-            (date(2026, 11, 13), date(2026, 11, 19)),
-        )
-        self.assertEqual(
-            mz543_report.resolve_reporting_week([date(2026, 10, 30), date(2026, 11, 5)]),
-            (date(2026, 10, 30), date(2026, 11, 5)),
-        )
-        # Fallback to today when no contract dates
-        self.assertEqual(
-            mz543_report.resolve_reporting_week([], today=date(2026, 11, 27)),
-            (date(2026, 11, 27), date(2026, 12, 3)),
-        )
-
     def test_build_entry_uses_full_contract_price_and_stage_dates(self):
         wb = Workbook()
         ws = wb.active
@@ -169,11 +149,10 @@ class Mz543ReportTests(unittest.TestCase):
         res = mz543_report.write_mz543_report(wb, entries)
         self.assertEqual(res.sheet_name, MZ543_SHEET_NAME)
         self.assertEqual(res.entries_count, 3)
-        self.assertEqual((res.week_start, res.week_end), (date(2026, 11, 20), date(2026, 11, 26)))
         self.assertIn(MZ543_SHEET_NAME, wb.sheetnames)
 
         ws = wb[MZ543_SHEET_NAME]
-        self.assertIn("с 20.11.2026 по 26.11.2026", ws["A1"].value)
+        self.assertEqual(ws["A1"].value, mz543_report.MZ543_TITLE_PLACEHOLDER)
         self.assertEqual(ws["H1"].value, "Срок поставки")
         self.assertEqual(ws["A2"].value, "Наименование программы")
         self.assertEqual(ws["P2"].value, "IX эт")

@@ -102,6 +102,15 @@ def find_document_files(notice_number, files_dir=FILES_DIR):
     contract_files = [path for path in matched_files if not is_protocol_file(path)]
 
     if len(protocol_files) != 1 or len(contract_files) != 1:
+        rechecked_contracts = []
+        for path in contract_files:
+            if is_protocol_document(path):
+                append_unique(protocol_files, path)
+            else:
+                rechecked_contracts.append(path)
+        contract_files = rechecked_contracts
+
+    if len(protocol_files) != 1 or len(contract_files) != 1:
         content_files = find_documents_by_content(notice_number, files_dir, set(matched_files))
         for path in content_files:
             append_unique(matched_files, path)

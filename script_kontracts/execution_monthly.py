@@ -14,7 +14,7 @@ from excel_tools import (
     values_are_equal,
 )
 from journal_register import get_public_value
-from settings import DATE_CELL_FORMAT, STAGE_NAMES, STAGE_SUFFIXES
+from settings import ALL_STAGE_NAMES, ALL_STAGE_SUFFIXES, DATE_CELL_FORMAT
 
 
 PUBLIC_SOURCE_FIELDS = {
@@ -71,12 +71,12 @@ def build_execution_rows(public_sheet, public_row, data, public_values_sheet=Non
 
     stage_rows = []
     has_stage_quantities = any(
-        data.get(f"Количество товара по {STAGE_SUFFIXES[stage]}") not in (None, "")
-        for stage in STAGE_NAMES
+        data.get(f"Количество товара по {ALL_STAGE_SUFFIXES[stage]}") not in (None, "")
+        for stage in ALL_STAGE_NAMES
     )
 
-    for stage in STAGE_NAMES:
-        suffix = STAGE_SUFFIXES[stage]
+    for stage in ALL_STAGE_NAMES:
+        suffix = ALL_STAGE_SUFFIXES[stage]
         quantity = data.get(f"Количество товара по {suffix}")
         if stage == "I" and quantity in (None, "") and not has_stage_quantities:
             quantity = data.get("Общее количество товара")

@@ -37,6 +37,8 @@ STAGE_SUFFIXES = {
     "IV": "IV этапу",
     "V": "V этапу",
 }
+ALL_STAGE_NAMES = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"]
+ALL_STAGE_SUFFIXES = {stage: f"{stage} этапу" for stage in ALL_STAGE_NAMES}
 
 COUNTRY_SUSPICIOUS_MARKERS = [
     "товар",
