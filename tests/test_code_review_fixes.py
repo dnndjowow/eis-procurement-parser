@@ -352,38 +352,41 @@ class CodeReviewRegressionTests(unittest.TestCase):
             self.assertEqual(parsed["Количество упаковок по потребности"], 25825.05)
             self.assertEqual(parsed["Количество целых упаковок"], 25826)
 
-        # Verify Excel formula replacement (including when cached value matches!) and preservation when missing
+        # Verify Excel formula replacement on actual AN/AZ/BA columns (NOT overwritten by write_price_calculation_block!)
+        # and date number_format reset on BA when source cell had dd.mm.yyyy
         wb = Workbook()
         ws = wb.active
         ws.title = "2027 год"
-        ws["A1"] = "Цена за ед. по ГК"
-        ws["B1"] = "кол-во упаковок по потребности"
-        ws["C1"] = "кол-во целых упаковок"
+        ws["AN1"] = "Цена за ед. по ГК"
+        ws["AZ1"] = "кол-во упаковок по потребности"
+        ws["BA1"] = "кол-во целых упаковок"
 
-        ws["A2"] = "=AF2/AP2"
-        ws["B2"] = "=AP2/BY2"
-        ws["C2"] = "=_xlfn.CEILING.MATH(AZ2)"
+        ws["AN2"] = "=AF2/AP2"
+        ws["AZ2"] = "=AP2/BY2"
+        ws["BA2"] = "=_xlfn.CEILING.MATH(AZ2)"
+        ws["BA2"].number_format = "dd\\.mm\\.yyyy"
 
-        # Row 2: Word values found -> formulas replaced
+        # Row 2: Word values found -> formulas replaced, AN stays numeric, BA date format fixed to #,##0.00
         vals_wb = Workbook()
         vals_ws = vals_wb.active
-        vals_ws["A2"] = 7209.06724989775
-        vals_ws["B2"] = 25825.05
-        vals_ws["C2"] = 25826
+        vals_ws["AN2"] = 7209.06724989775
+        vals_ws["AZ2"] = 25825.05
+        vals_ws["BA2"] = 25826
 
         excel_tools.write_data_to_row(ws, parsed, row=2, values_sheet=vals_ws, apply_changes=True)
-        self.assertAlmostEqual(ws["A2"].value, 7209.06724989775)
-        self.assertEqual(ws["B2"].value, 25825.05)
-        self.assertEqual(ws["C2"].value, 25826)
+        self.assertAlmostEqual(ws["AN2"].value, 7209.06724989775)
+        self.assertEqual(ws["AZ2"].value, 25825.05)
+        self.assertEqual(ws["BA2"].value, 25826)
+        self.assertEqual(ws["BA2"].number_format, "#,##0.00")
 
         # Row 3: Word values NOT found -> formulas kept intact
-        ws["A3"] = "=AF3/AP3"
-        ws["B3"] = "=AP3/BY3"
-        ws["C3"] = "=_xlfn.CEILING.MATH(AZ3)"
+        ws["AN3"] = "=AF3/AP3"
+        ws["AZ3"] = "=AP3/BY3"
+        ws["BA3"] = "=_xlfn.CEILING.MATH(AZ3)"
         excel_tools.write_data_to_row(ws, {}, row=3, apply_changes=True)
-        self.assertEqual(ws["A3"].value, "=AF3/AP3")
-        self.assertEqual(ws["B3"].value, "=AP3/BY3")
-        self.assertEqual(ws["C3"].value, "=_xlfn.CEILING.MATH(AZ3)")
+        self.assertEqual(ws["AN3"].value, "=AF3/AP3")
+        self.assertEqual(ws["AZ3"].value, "=AP3/BY3")
+        self.assertEqual(ws["BA3"].value, "=_xlfn.CEILING.MATH(AZ3)")
 
         # Multi-year contract keeps identical values across both years
         wb_my = Workbook()

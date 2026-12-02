@@ -378,8 +378,9 @@ def build_price_calculation_values(sheet, data, row):
     values = {
         "AP": f"=SUM(AQ{row}:{stage_end}{row})",
         "AM": f"=AG{row}/AP{row}",
-        "AN": f"=AF{row}/AP{row}",
     }
+    if get_number_value(data, "Цена за ед. по ГК") is None:
+        values["AN"] = f"=AF{row}/AP{row}"
 
     eis_price = get_number_value(data, "Цена контракта ЕИС")
     if eis_price is None:
@@ -908,6 +909,14 @@ def write_data_to_row(
 
             if apply_changes:
                 sheet[f'{column}{row}'] = new_value
+                if (
+                    field_key in NUMERIC_PUBLIC_FIELDS
+                    and isinstance(new_value, (int, float))
+                    and not isinstance(new_value, bool)
+                ):
+                    current_fmt = str(sheet[f'{column}{row}'].number_format or "").lower()
+                    if any(token in current_fmt for token in ("yy", "dd", "mm")):
+                        sheet[f'{column}{row}'].number_format = "#,##0.00"
             changed = True
             if apply_changes and is_optional_date_field(field_key):
                 sheet[f'{column}{row}'].number_format = DATE_CELL_FORMAT
