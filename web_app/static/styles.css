@@ -200,6 +200,10 @@ body {
   background: var(--err);
 }
 
+.step-badge.cancelled {
+  background: var(--text-muted);
+}
+
 /* Mode Selector */
 .mode-grid {
   display: grid;
@@ -443,6 +447,29 @@ body {
   background: var(--surface-muted);
 }
 
+.btn-danger-outline {
+  background: #fff;
+  color: var(--err);
+  border-color: var(--err-border);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background: var(--err-soft);
+  border-color: var(--err);
+}
+
+.btn-sm {
+  padding: 5px 12px;
+  font-size: 12.5px;
+  border-radius: 8px;
+}
+
+.progress-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .btn-ghost {
   background: var(--surface-muted);
   color: var(--text-secondary);
@@ -553,6 +580,12 @@ body {
   background: var(--err);
 }
 
+.progress-bar.cancelled {
+  width: 100%;
+  animation: none;
+  background: #94a3b8;
+}
+
 @keyframes slide {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(300%); }
@@ -574,6 +607,19 @@ body {
 .result-banner.error {
   background: var(--err-soft);
   border-color: var(--err-border);
+}
+
+.result-banner.cancelled {
+  background: var(--surface-muted);
+  border-color: var(--border-strong);
+}
+
+.result-banner.cancelled .result-banner-title {
+  color: var(--text);
+}
+
+.result-banner.cancelled .result-banner-sub {
+  color: var(--text-secondary);
 }
 
 .result-banner-title {
@@ -803,7 +849,8 @@ body {
 }
 
 .hs-done { background: var(--success-soft); color: #166534; }
-.hs-running, .hs-queued { background: var(--primary-soft); color: #1d4ed8; }
+.hs-running, .hs-queued, .hs-cancelling { background: var(--primary-soft); color: #1d4ed8; }
+.hs-cancelled { background: #e2e8f0; color: #475569; }
 .hs-error { background: var(--err-soft); color: #991b1b; }
 
 .history-meta {

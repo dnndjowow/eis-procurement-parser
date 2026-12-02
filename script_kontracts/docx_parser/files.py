@@ -51,14 +51,14 @@ def find_files(files_dir: str = DEFAULT_FILES_DIR) -> Tuple[str, str]:
     )
 
 
-def parse_document_pair(protocol_file: str, contract_file: str, json_dir: str = None) -> Tuple[Dict, Dict]:
+def parse_document_pair(protocol_file: str | None, contract_file: str, json_dir: str = None) -> Tuple[Dict, Dict]:
     """
-    Парсит конкретную пару файлов: протокол и контракт.
+    Парсит пару файлов: протокол (опционально) и контракт.
 
     Returns:
         Кортеж: (данные_протокола, данные_контракта)
     """
-    protocol_data = parse_protocol(protocol_file)
+    protocol_data = parse_protocol(protocol_file) if protocol_file else {"ppiop": {}}
     contract_data = parse_contract(contract_file)
 
     if json_dir:

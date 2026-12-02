@@ -1,8 +1,11 @@
+import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 from web_app import server as web_server
 
@@ -108,6 +111,124 @@ class WebAppTests(unittest.TestCase):
 
             self.assertFalse(old_dir.exists())
             self.assertTrue(fresh_dir.exists())
+
+    def test_create_job_unpacks_single_zip_with_excel_docx_nested_zip_and_skips_junk(self):
+        nested_buf = io.BytesIO()
+        with zipfile.ZipFile(nested_buf, "w") as nested:
+            nested.writestr("ФАС_решение.docx", b"FAS_DOCX")
+
+        bundle_buf = io.BytesIO()
+        with zipfile.ZipFile(bundle_buf, "w") as bundle:
+            bundle.writestr("папка/Публикация_2026.xlsx", b"PUB_XLSX")
+            bundle.writestr("папка/контракт_001.docx", b"CONTRACT_DOCX")
+            bundle.writestr("__MACOSX/._контракт_001.docx", b"JUNK")
+            bundle.writestr("~$temp.docx", b"LOCK")
+            bundle.writestr("фас.zip", nested_buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            manager = web_server.JobManager(runs_dir=Path(tmp_dir), start_worker=False)
+            job = manager.create_job("kontracts", [("все_файлы.zip", bundle_buf.getvalue())])
+
+            extracted_names = sorted(p.name for p in job.input_dir.iterdir())
+            self.assertEqual(
+                extracted_names,
+                sorted(["Публикация_2026.xlsx", "контракт_001.docx", "ФАС_решение.docx"]),
+            )
+            self.assertEqual(len(job.input_files), 3)
+
+    def test_create_job_supports_excel_plus_zip_and_rejects_corrupt_zip(self):
+        contracts_buf = io.BytesIO()
+        with zipfile.ZipFile(contracts_buf, "w") as zf:
+            zf.writestr("0873400003926001019-0001.docx", b"DOC1")
+            zf.writestr("0873400003926001019 ППИОП.docx", b"DOC2")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            runs_dir = Path(tmp_dir)
+            manager = web_server.JobManager(runs_dir=runs_dir, start_worker=False)
+            job = manager.create_job(
+                "kontracts",
+                [
+                    ("Публикация.xlsx", b"PUB"),
+                    ("контракты.zip", contracts_buf.getvalue()),
+                ],
+            )
+            extracted_names = sorted(p.name for p in job.input_dir.iterdir())
+            self.assertEqual(
+                extracted_names,
+                sorted([
+                    "Публикация.xlsx",
+                    "0873400003926001019-0001.docx",
+                    "0873400003926001019 ППИОП.docx",
+                ]),
+            )
+
+            with self.assertRaisesRegex(ValueError, "Поврежденный ZIP-архив"):
+                manager.create_job("zakupki", [("broken.zip", b"not a zip")])
+
+    def test_cancel_queued_job_rolls_back_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            runs_dir = Path(tmp_dir)
+            manager = web_server.JobManager(runs_dir=runs_dir, start_worker=False)
+            job = manager.create_job("zakupki", [("закупка.docx", b"DOC")])
+            job_root = job.input_dir.parent
+            self.assertTrue(job_root.exists())
+
+            cancelled = manager.cancel_job(job.id)
+            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertFalse(job_root.exists())
+            self.assertIsNone(manager.get_download_path(job.id, "excel"))
+
+    def test_cancel_running_subprocess_kills_worker_and_rolls_back_outputs(self):
+        # Launch a tiny Python subprocess that writes a partial output file and sleeps
+        script = (
+            "import pathlib, sys, time; "
+            "out = pathlib.Path(sys.argv[1]); "
+            "(out / 'partial.xlsx').write_bytes(b'PARTIAL'); "
+            "print('INFO: started', flush=True); "
+            "time.sleep(30)"
+        )
+
+        def cmd_builder(mode, input_dir, output_dir):
+            return [sys.executable, "-u", "-c", script, str(output_dir)]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            runs_dir = Path(tmp_dir)
+            manager = web_server.JobManager(
+                runs_dir=runs_dir,
+                runner=None,
+                worker_cmd_builder=cmd_builder,
+                start_worker=True,
+            )
+            try:
+                job = manager.create_job("zakupki", [("закупка.docx", b"DOC")])
+                job_root = job.input_dir.parent
+
+                # Wait until subprocess has started and written partial.xlsx
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    state = manager.get_job(job.id, include_logs=True)
+                    if state["status"] == "running" and (job.output_dir / "partial.xlsx").exists():
+                        break
+                    time.sleep(0.05)
+
+                self.assertTrue((job.output_dir / "partial.xlsx").exists())
+                manager.cancel_job(job.id)
+
+                # Wait for rollback completion
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    state = manager.get_job(job.id, include_logs=True)
+                    if state["status"] == "cancelled":
+                        break
+                    time.sleep(0.05)
+
+                state = manager.get_job(job.id, include_logs=True)
+                self.assertEqual(state["status"], "cancelled")
+                self.assertFalse(state["has_excel"])
+                self.assertFalse(job_root.exists())
+                self.assertIsNone(manager.get_download_path(job.id, "excel"))
+            finally:
+                manager.stop()
 
 
 if __name__ == "__main__":

@@ -215,6 +215,102 @@ class CodeReviewRegressionTests(unittest.TestCase):
             self.assertEqual(found_protocol, protocol_path)
             self.assertEqual(found_contract, contract_path)
 
+    def test_contract_without_protocol_allowed_with_warn(self):
+        notice = "0873400003926001888"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            folder = Path(tmp_dir)
+            contract_path = folder / f"{notice}-0001.docx"
+            doc_c = Document()
+            doc_c.add_paragraph(f"Государственный контракт № {notice}-0001")
+            doc_c.save(contract_path)
+
+            document_search.read_docx_text.cache_clear()
+            # Default strict mode still raises
+            with self.assertRaisesRegex(ValueError, "нет протокола"):
+                document_search.find_document_pair(notice, folder)
+
+            # Pipeline mode allows missing protocol
+            proto, contr = document_search.find_document_pair(
+                notice,
+                folder,
+                allow_missing_protocol=True,
+            )
+            self.assertIsNone(proto)
+            self.assertEqual(contr, contract_path)
+
+            # End-to-end process_notice runs with WARN instead of document_error
+            from script_kontracts.config import field_mappings_public
+
+            wb = Workbook()
+            pub = wb.active
+            pub.title = "2027 год"
+            headers = [
+                "Основание для заключения Номер извещения/ распоряжение/ ст. № 44-ФЗ",
+                "МНН закупаемого лекарственного препарата",
+                "Нормативно-правовой акт, в рамках которого осуществляется централизованная закупка лекарственных препаратов",
+            ]
+            for _, col_or_header in field_mappings_public:
+                if len(col_or_header) > 2 and col_or_header not in headers:
+                    headers.append(col_or_header)
+            for idx, h in enumerate(headers, start=1):
+                pub.cell(1, idx, value=h)
+            pub.cell(2, 1, value=notice)
+            pub.cell(2, 2, value="Инсулин")
+            pub.cell(2, 3, value="1416")
+
+            journal = wb.create_sheet("Журнал регистр")
+            for idx, (_, col_name) in enumerate(main_file_kontract.validate_journal_sheet.__globals__["JOURNAL_FIELD_MAPPINGS"], start=1):
+                journal.cell(1, idx, value=col_name)
+
+            exec_ws = wb.create_sheet("исп_по_мес")
+            for field, col in main_file_kontract.validate_execution_sheet.__globals__["EXECUTION_COLUMN_MAP"].items():
+                alias = main_file_kontract.validate_execution_sheet.__globals__["EXECUTION_FIELD_ALIASES"][field][0]
+                exec_ws[f"{col}1"] = alias
+
+            target = main_file_kontract.NoticeTarget(sheet=pub, values_sheet=pub, row=2)
+            fake_eis = {
+                "eis": {
+                    "Номер контракта": f"{notice}-0001",
+                    "Поставщик": "ООО Ромашка",
+                    "Дата заключения контракта": "25.11.2026",
+                    "Цена контракта": "100000",
+                    "URL страницы": "https://zakupki.gov.ru/epz/contract/1",
+                    "Номер реестровой записи контракта": "1234567890",
+                }
+            }
+            fake_contract = {
+                "technical_characteristics": {"Торговое наименование": "ТестПрепарат"},
+                "delivery_terms": {
+                    "Общее количество товара": 100,
+                    "Количество товара по I этапу": 100,
+                    "Срок поставки по I этапу": date(2027, 3, 1),
+                },
+                "funding_terms": {},
+                "contract_terms": {"Цена контракта": 100000, "ИНН": "7707083893"},
+            }
+
+            with (
+                mock.patch.object(main_file_kontract, "fetch_eis_data", return_value=fake_eis),
+                mock.patch.object(
+                    main_file_kontract,
+                    "parse_document_pair",
+                    return_value=({"ppiop": {}}, fake_contract),
+                ) as parse_mock,
+            ):
+                res = main_file_kontract.process_notice(
+                    notice,
+                    [target],
+                    journal,
+                    files_dir=folder,
+                    execution_sheet=exec_ws,
+                    write_enabled=True,
+                )
+
+            parse_mock.assert_called_once_with(None, str(contract_path))
+            self.assertEqual(res.status, "processed")
+            self.assertTrue(any("без протокола" in w for w in res.warnings), res.warnings)
+            self.assertTrue(any("без протокола" in line for line in res.missing_field_lines), res.missing_field_lines)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -514,7 +514,11 @@ def process_notice(
     on_before_write=None,
 ):
     try:
-        document_pair = find_document_pair(notice_number, files_dir)
+        document_pair = find_document_pair(
+            notice_number,
+            files_dir,
+            allow_missing_protocol=True,
+        )
     except ValueError as e:
         print(f'ERR {notice_number}: ошибка документов, {e}')
         return ProcessResult("document_error")
@@ -523,6 +527,7 @@ def process_notice(
         return ProcessResult("skipped")
 
     protocol_file, contract_file = document_pair
+    protocol_missing = protocol_file is None
 
     try:
         eis_data = fetch_eis_data(notice_number)
@@ -532,8 +537,8 @@ def process_notice(
 
     try:
         protocol_data, contract_data = parse_document_pair(
-            str(protocol_file),
-            str(contract_file)
+            str(protocol_file) if protocol_file is not None else None,
+            str(contract_file),
         )
     except Exception as e:
         print(f'ERR {notice_number}: ошибка документов ({e})')
@@ -546,6 +551,11 @@ def process_notice(
     missing_fields_list = get_missing_fields(data)
     missing_warnings = []
     missing_field_lines = []
+    if protocol_missing:
+        proto_warn = 'протокол не найден — контракт обработан без протокола (проверь поля протокола вручную)'
+        missing_warnings.append(proto_warn)
+        missing_field_lines.append(f'    - WARN: {proto_warn}')
+        print(f'WARN {notice_number}: {proto_warn}')
     if missing_fields_list:
         missing_text = ', '.join(missing_fields_list)
         missing_warnings.append(f'не найдены поля (заполнить вручную): {missing_text}')
@@ -660,9 +670,11 @@ def process_notice(
         print(f'WARN {notice_number}: {warning}')
     warnings.extend(mz543_entry.warnings)
 
+    found_docs_label = 'найдено 1/2 (без протокола)' if protocol_missing else 'найдено 2/2'
+
     if changed:
         print(
-            f'{status_prefix}  {notice_number}: найдено 2/2, данные Excel {filled_fields}/{total_fields}; '
+            f'{status_prefix}  {notice_number}: {found_docs_label}, данные Excel {filled_fields}/{total_fields}; '
             f'{publication_status}; {journal_status}; {execution_status}{fas_status_suffix}'
         )
         return ProcessResult(
@@ -682,7 +694,7 @@ def process_notice(
         )
 
     print(
-        f'{status_prefix}  {notice_number}: найдено 2/2, данные Excel {filled_fields}/{total_fields}; '
+        f'{status_prefix}  {notice_number}: {found_docs_label}, данные Excel {filled_fields}/{total_fields}; '
         f'{publication_status}; {journal_status}; {execution_status}{fas_status_suffix}'
     )
     return ProcessResult(

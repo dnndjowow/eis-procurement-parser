@@ -91,7 +91,7 @@
       </div>
 
       <div class="mode-hint" id="mode-hint">
-        Загрузите <strong>1 файл «Публикации» (.xlsx)</strong> и Word/ZIP-документы контрактов, протоколов и решений ФАС.
+        Загрузите <strong>1 общий ZIP-архив</strong> (Публикация + контракты/протоколы/ФАС) либо отдельно <strong>.xlsx + .zip / .docx</strong>. Контракты без протокола тоже обработаются с пометкой WARN.
       </div>
     </section>
 
@@ -111,8 +111,8 @@
             <line x1="12" y1="3" x2="12" y2="15"/>
           </svg>
         </div>
-        <div class="dropzone-title">Перетащите файлы сюда или нажмите для выбора</div>
-        <div class="dropzone-sub">Поддерживаются .docx, .xlsx, .zip — можно выбрать сразу всю пачку</div>
+        <div class="dropzone-title">Перетащите файлы или ZIP-архив сюда</div>
+        <div class="dropzone-sub">Поддерживаются .zip (распакуется автоматически), .docx и .xlsx</div>
       </div>
 
       <div class="file-list-wrap hidden" id="file-list-wrap">
@@ -146,7 +146,12 @@
       <div id="progress-block">
         <div class="progress-status-row">
           <span id="progress-text">Подготовка задачи…</span>
-          <span class="progress-meta" id="progress-meta"></span>
+          <div class="progress-right">
+            <span class="progress-meta" id="progress-meta"></span>
+            <button type="button" class="btn btn-danger-outline btn-sm hidden" id="cancel-btn">
+              ✕ Отменить
+            </button>
+          </div>
         </div>
         <div class="progress-track">
           <div class="progress-bar indeterminate" id="progress-bar"></div>

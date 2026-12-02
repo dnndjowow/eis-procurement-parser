@@ -1,11 +1,11 @@
 (() => {
   const MODE_HINTS = {
     kontracts:
-      'Загрузите <strong>1 файл «Публикации» (.xlsx)</strong> и Word/ZIP-документы контрактов, протоколов и решений ФАС.',
+      'Загрузите <strong>1 общий ZIP-архив</strong> (Публикация + контракты/протоколы/ФАС) либо отдельно <strong>.xlsx + .zip / .docx</strong>. Контракты без протокола тоже обработаются с пометкой WARN.',
     zakupki:
-      'Загрузите <strong>Word-файлы проектов контрактов (.docx)</strong>. Данные из ЕИС загрузятся автоматически.',
+      'Загрузите <strong>1 ZIP-архив со всеми закупками</strong> или выберите Word-файлы (.docx) напрямую. Данные из ЕИС загрузятся автоматически.',
     weekly_report:
-      'Загрузите <strong>1 актуальный файл «Публикации» (.xlsx)</strong>, сохранённый в Excel (для пересчёта формул).',
+      'Загрузите <strong>1 актуальный файл «Публикации» (.xlsx)</strong> (или ZIP с ним), сохранённый в Excel для пересчёта формул.',
   };
 
   let selectedMode = "kontracts";
@@ -29,6 +29,7 @@
   const resultTitle = document.getElementById("result-title");
   const progressText = document.getElementById("progress-text");
   const progressMeta = document.getElementById("progress-meta");
+  const cancelBtn = document.getElementById("cancel-btn");
   const progressBar = document.getElementById("progress-bar");
   const resultBanner = document.getElementById("result-banner");
   const resultBannerTitle = document.getElementById("result-banner-title");
@@ -209,18 +210,25 @@
     const logs = job.logs || [];
     renderLogs(logs);
 
-    if (job.status === "queued" || job.status === "running") {
+    if (job.status === "queued" || job.status === "running" || job.status === "cancelling") {
       resultStepBadge.className = "step-badge";
       resultStepBadge.textContent = "3";
       resultTitle.textContent = `Обработка: ${job.mode_label}`;
       progressBar.className = "progress-bar indeterminate";
-      progressText.textContent =
-        job.status === "queued"
-          ? job.queue_position > 0
+      if (job.status === "cancelling") {
+        progressText.textContent = "Отмена задачи и откат временных файлов…";
+      } else if (job.status === "queued") {
+        progressText.textContent =
+          job.queue_position > 0
             ? `В очереди (перед вами задач: ${job.queue_position})…`
-            : "Задача в очереди…"
-          : "Идёт обработка документов и загрузка данных…";
+            : "Задача в очереди…";
+      } else {
+        progressText.textContent = "Идёт обработка документов и загрузка данных…";
+      }
       progressMeta.textContent = logs.length ? `Строк в журнале: ${logs.length}` : "";
+      cancelBtn.classList.remove("hidden");
+      cancelBtn.disabled = job.status === "cancelling";
+      cancelBtn.textContent = job.status === "cancelling" ? "Отменяем…" : "✕ Отменить";
       resultBanner.classList.add("hidden");
       statsRow.classList.add("hidden");
       warningsBox.classList.add("hidden");
@@ -228,21 +236,35 @@
       return;
     }
 
-    // Finished: done or error
+    // Finished: done, error, or cancelled
+    cancelBtn.classList.add("hidden");
+    const isCancelled = job.status === "cancelled";
     const isError = job.status === "error";
-    resultStepBadge.className = `step-badge ${isError ? "error" : "done"}`;
-    resultStepBadge.textContent = isError ? "!" : "✓";
-    resultTitle.textContent = isError
+
+    resultStepBadge.className = `step-badge ${isCancelled ? "cancelled" : isError ? "error" : "done"}`;
+    resultStepBadge.textContent = isCancelled ? "✕" : isError ? "!" : "✓";
+    resultTitle.textContent = isCancelled
+      ? `Отменено (${job.mode_label})`
+      : isError
       ? `Ошибка при обработке (${job.mode_label})`
       : `Готово (${job.mode_label})`;
 
-    progressBar.className = `progress-bar ${isError ? "error" : "done"}`;
-    progressText.textContent = isError ? "Обработка завершилась с ошибкой" : "Обработка успешно завершена";
+    progressBar.className = `progress-bar ${isCancelled ? "cancelled" : isError ? "error" : "done"}`;
+    progressText.textContent = isCancelled
+      ? "Задача отменена — выполнен откат"
+      : isError
+      ? "Обработка завершилась с ошибкой"
+      : "Обработка успешно завершена";
     progressMeta.textContent = job.finished_at ? `Завершено: ${job.finished_at}` : "";
 
     resultBanner.classList.remove("hidden");
     resultBanner.classList.toggle("error", isError);
-    if (isError) {
+    resultBanner.classList.toggle("cancelled", isCancelled);
+    if (isCancelled) {
+      resultBannerTitle.textContent = "Обработка отменена";
+      resultBannerSub.textContent =
+        "Все промежуточные файлы удалены (откат выполнен), исходные данные не затронуты";
+    } else if (isError) {
       resultBannerTitle.textContent = "Не удалось сформировать итоговый файл";
       resultBannerSub.textContent = job.error_message || "Проверьте подробный журнал ниже";
     } else if (job.has_excel) {
@@ -256,18 +278,25 @@
       resultBannerSub.textContent = "Откройте отчёт (.txt) или журнал, чтобы увидеть причину";
     }
 
-    if (job.has_excel) {
+    if (!isCancelled && job.has_excel) {
       downloadExcelBtn.href = `/api/jobs/${job.id}/download/excel`;
       downloadExcelBtn.classList.remove("hidden");
     } else {
       downloadExcelBtn.classList.add("hidden");
     }
 
-    if (job.has_report) {
+    if (!isCancelled && job.has_report) {
       downloadReportBtn.href = `/api/jobs/${job.id}/download/report`;
       downloadReportBtn.classList.remove("hidden");
     } else {
       downloadReportBtn.classList.add("hidden");
+    }
+
+    if (isCancelled) {
+      statsRow.classList.add("hidden");
+      warningsBox.classList.add("hidden");
+      logDetails.open = false;
+      return;
     }
 
     statFiles.textContent = job.files_count ?? 0;
@@ -302,8 +331,8 @@
       const job = await resp.json();
       if (job.id !== activeJobId) return;
       renderJob(job);
-      if (job.status === "queued" || job.status === "running") {
-        pollTimer = setTimeout(() => pollJob(jobId), 1000);
+      if (job.status === "queued" || job.status === "running" || job.status === "cancelling") {
+        pollTimer = setTimeout(() => pollJob(jobId), 800);
       } else {
         runBtn.disabled = !selectedFiles.length;
         refreshHistory();
@@ -312,6 +341,28 @@
       pollTimer = setTimeout(() => pollJob(jobId), 2000);
     }
   }
+
+  cancelBtn.addEventListener("click", async () => {
+    if (!activeJobId) return;
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = "Отменяем…";
+    try {
+      const resp = await fetch(`/api/jobs/${activeJobId}/cancel`, { method: "POST" });
+      if (resp.ok) {
+        const job = await resp.json();
+        renderJob(job);
+        if (job.status === "cancelling") {
+          pollJob(activeJobId);
+        } else {
+          runBtn.disabled = !selectedFiles.length;
+          refreshHistory();
+        }
+      }
+    } catch {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = "✕ Отменить";
+    }
+  });
 
   runBtn.addEventListener("click", async () => {
     if (!selectedFiles.length) return;
@@ -365,6 +416,8 @@
     if (status === "done") return "Готово";
     if (status === "running") return "В работе";
     if (status === "queued") return "В очереди";
+    if (status === "cancelling") return "Отменяется";
+    if (status === "cancelled") return "Отменено";
     return "Ошибка";
   }
 

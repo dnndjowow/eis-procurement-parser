@@ -1,23 +1,27 @@
 import argparse
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import mimetypes
+import os
 from pathlib import Path
 import queue
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 from urllib.parse import quote, unquote, urlparse
 import uuid
 import webbrowser
+import zipfile
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -30,6 +34,8 @@ if str(BASE_DIR) not in sys.path:
 if str(CONTRACTS_DIR) not in sys.path:
     sys.path.insert(0, str(CONTRACTS_DIR))
 
+from web_app.worker import run_mode_isolated
+
 
 MODE_LABELS = {
     "kontracts": "Контракты",
@@ -38,9 +44,13 @@ MODE_LABELS = {
 }
 
 ALLOWED_EXTENSIONS = {".docx", ".xlsx", ".xls", ".zip"}
+EXTRACTABLE_EXTENSIONS = {".docx", ".xlsx", ".xls"}
 JOB_RETENTION_HOURS = 24
 MAX_HISTORY_JOBS = 25
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB per request
+MAX_ZIP_EXTRACTED_BYTES = 500 * 1024 * 1024  # 500 MB extracted safety cap
+MAX_ZIP_EXTRACTED_FILES = 1000
+MAX_ZIP_NESTING_DEPTH = 2
 
 
 @dataclass
@@ -48,7 +58,7 @@ class JobRecord:
     id: str
     mode: str
     mode_label: str
-    status: str = "queued"  # queued | running | done | error
+    status: str = "queued"  # queued | running | cancelling | cancelled | done | error
     created_at: str = ""
     started_at: str = ""
     finished_at: str = ""
@@ -61,6 +71,7 @@ class JobRecord:
     excel_path: Path | None = None
     report_path: Path | None = None
     error_message: str = ""
+    cancel_requested: bool = False
 
     def to_dict(self, include_logs=False, queue_position=0):
         payload = {
@@ -84,6 +95,7 @@ class JobRecord:
             "error_message": self.error_message,
             "queue_position": queue_position,
             "log_lines_count": len(self.logs),
+            "cancellable": self.status in ("queued", "running"),
         }
         if include_logs:
             payload["logs"] = list(self.logs)
@@ -131,6 +143,106 @@ def sanitize_filename(raw_name):
     return name
 
 
+def decode_zip_member_name(zip_info):
+    """Decode ZIP member filename handling UTF-8, CP866 (Windows Cyrillic), and CP1251."""
+    raw_name = zip_info.filename
+    if zip_info.flag_bits & 0x800:
+        return raw_name
+    try:
+        raw_bytes = raw_name.encode("cp437")
+    except UnicodeEncodeError:
+        return raw_name
+
+    for encoding in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_name
+
+
+def _write_unique_file(target_dir, filename, payload):
+    safe_name = sanitize_filename(filename)
+    suffix = Path(safe_name).suffix.lower()
+    target = target_dir / safe_name
+    counter = 1
+    while target.exists():
+        stem = Path(safe_name).stem
+        target = target_dir / f"{stem}_{counter}{suffix}"
+        counter += 1
+    target.write_bytes(payload)
+    return target.name
+
+
+def unpack_zip_bytes(
+    zip_bytes,
+    target_dir,
+    archive_name="archive.zip",
+    depth=0,
+    stats=None,
+):
+    """Safely unpack .docx/.xlsx/.xls (and nested .zip) from an uploaded ZIP into target_dir."""
+    if stats is None:
+        stats = {"files": 0, "bytes": 0}
+
+    extracted_names = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                decoded_path = decode_zip_member_name(info).replace("\\", "/")
+                parts = [part for part in decoded_path.split("/") if part]
+                if not parts:
+                    continue
+                if any(part == "__MACOSX" for part in parts):
+                    continue
+                base_name = parts[-1]
+                if base_name.startswith("._") or base_name.startswith("~$") or base_name == ".DS_Store":
+                    continue
+
+                suffix = Path(base_name).suffix.lower()
+                if suffix not in EXTRACTABLE_EXTENSIONS and suffix != ".zip":
+                    continue
+
+                if info.file_size > MAX_ZIP_EXTRACTED_BYTES:
+                    raise ValueError(f"Файл «{base_name}» внутри архива «{archive_name}» слишком большой")
+
+                payload = archive.read(info)
+                stats["bytes"] += len(payload)
+                if stats["bytes"] > MAX_ZIP_EXTRACTED_BYTES:
+                    raise ValueError(
+                        f"Превышен лимит распаковки архива «{archive_name}» (максимум 500 МБ)"
+                    )
+
+                if suffix == ".zip":
+                    if depth < MAX_ZIP_NESTING_DEPTH:
+                        extracted_names.extend(
+                            unpack_zip_bytes(
+                                payload,
+                                target_dir,
+                                archive_name=base_name,
+                                depth=depth + 1,
+                                stats=stats,
+                            )
+                        )
+                    else:
+                        stats["files"] += 1
+                        if stats["files"] > MAX_ZIP_EXTRACTED_FILES:
+                            raise ValueError("Слишком много файлов в архиве (максимум 1000)")
+                        extracted_names.append(_write_unique_file(target_dir, base_name, payload))
+                    continue
+
+                stats["files"] += 1
+                if stats["files"] > MAX_ZIP_EXTRACTED_FILES:
+                    raise ValueError("Слишком много файлов в архиве (максимум 1000)")
+                extracted_names.append(_write_unique_file(target_dir, base_name, payload))
+    except zipfile.BadZipFile:
+        raise ValueError(f"Поврежденный ZIP-архив: «{archive_name}»")
+
+    return extracted_names
+
+
 def parse_multipart_form_data(content_type, body_bytes):
     """Parse multipart/form-data using Python stdlib email parser (Python 3.12+ safe)."""
     header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
@@ -158,35 +270,39 @@ def parse_multipart_form_data(content_type, body_bytes):
     return fields, files
 
 
-def run_mode_isolated(mode, input_dir, output_dir):
-    if mode == "kontracts":
-        from script_kontracts.main_file_kontract import main as run_kontracts
-
-        return run_kontracts(input_dir=input_dir, output_dir=output_dir)
-
-    if mode == "zakupki":
-        from script_zakupki.main_file_zakupki import main as run_zakupki
-
-        return run_zakupki(input_dir=input_dir, output_dir=output_dir)
-
-    if mode == "weekly_report":
-        from script_weekly_report.main_file_report import main as run_weekly_report
-
-        return run_weekly_report(input_dir=input_dir, output_dir=output_dir)
-
-    raise ValueError(f"Неизвестный режим: {mode}")
+def _default_worker_cmd(mode, input_dir, output_dir):
+    return [
+        sys.executable,
+        "-u",
+        "-m",
+        "web_app.worker",
+        "--mode",
+        mode,
+        "--input",
+        str(input_dir),
+        "--output",
+        str(output_dir),
+    ]
 
 
 class JobManager:
-    def __init__(self, runs_dir=RUNS_DIR, runner=run_mode_isolated, start_worker=True):
+    def __init__(
+        self,
+        runs_dir=RUNS_DIR,
+        runner=None,
+        worker_cmd_builder=None,
+        start_worker=True,
+    ):
         self.runs_dir = Path(runs_dir)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self._runner = runner
+        self._worker_cmd_builder = worker_cmd_builder or _default_worker_cmd
         self._lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
         self._order: list[str] = []
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._active_job_id: str | None = None
+        self._active_process: subprocess.Popen | None = None
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
 
@@ -201,6 +317,13 @@ class JobManager:
 
     def stop(self):
         self._stop_event.set()
+        with self._lock:
+            proc = self._active_process
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
         self._queue.put(None)
         if self._worker_thread is not None:
             self._worker_thread.join(timeout=5)
@@ -234,23 +357,34 @@ class JobManager:
         output_dir.mkdir(parents=True, exist_ok=True)
 
         saved_names = []
-        for raw_name, content in uploaded_files:
-            safe_name = sanitize_filename(raw_name)
-            suffix = Path(safe_name).suffix.lower()
-            if suffix not in ALLOWED_EXTENSIONS:
-                shutil.rmtree(job_root, ignore_errors=True)
-                raise ValueError(
-                    f"Неподдерживаемый формат файла «{safe_name}». "
-                    "Допустимы: .docx, .xlsx, .xls, .zip"
-                )
-            target = input_dir / safe_name
-            counter = 1
-            while target.exists():
-                stem = Path(safe_name).stem
-                target = input_dir / f"{stem}_{counter}{suffix}"
-                counter += 1
-            target.write_bytes(content)
-            saved_names.append(target.name)
+        zip_stats = {"files": 0, "bytes": 0}
+        try:
+            for raw_name, content in uploaded_files:
+                safe_name = sanitize_filename(raw_name)
+                suffix = Path(safe_name).suffix.lower()
+                if suffix not in ALLOWED_EXTENSIONS:
+                    raise ValueError(
+                        f"Неподдерживаемый формат файла «{safe_name}». "
+                        "Допустимы: .docx, .xlsx, .xls, .zip"
+                    )
+
+                if suffix == ".zip":
+                    extracted = unpack_zip_bytes(
+                        content,
+                        input_dir,
+                        archive_name=safe_name,
+                        stats=zip_stats,
+                    )
+                    if not extracted:
+                        raise ValueError(
+                            f"В архиве «{safe_name}» не найдено поддерживаемых файлов (.docx, .xlsx)"
+                        )
+                    saved_names.extend(extracted)
+                else:
+                    saved_names.append(_write_unique_file(input_dir, safe_name, content))
+        except Exception:
+            shutil.rmtree(job_root, ignore_errors=True)
+            raise
 
         job = JobRecord(
             id=job_id,
@@ -269,12 +403,72 @@ class JobManager:
             if len(self._order) > MAX_HISTORY_JOBS:
                 for old_id in self._order[MAX_HISTORY_JOBS:]:
                     old_job = self._jobs.pop(old_id, None)
-                    if old_job and old_job.status in ("done", "error"):
+                    if old_job and old_job.status in ("done", "error", "cancelled"):
                         shutil.rmtree(old_job.input_dir.parent, ignore_errors=True)
                 self._order = self._order[:MAX_HISTORY_JOBS]
 
         self._queue.put(job_id)
         return job
+
+    def cancel_job(self, job_id):
+        """Cancel a queued or running job and roll back all generated files transactionally."""
+        proc_to_terminate = None
+
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return None
+
+            if job.status in ("done", "error", "cancelled"):
+                return job.to_dict(include_logs=True)
+
+            job.cancel_requested = True
+
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+                job.excel_path = None
+                job.report_path = None
+                job.logs.append("INFO: Задача отменена до запуска — временные файлы удалены (откат выполнен).")
+                job_root = job.input_dir.parent
+            else:
+                job.status = "cancelling"
+                job.logs.append("INFO: Запрошена отмена — останавливаем процесс и откатываем изменения...")
+                proc_to_terminate = self._active_process if self._active_job_id == job_id else None
+                job_root = None
+
+        if job_root is not None:
+            shutil.rmtree(job_root, ignore_errors=True)
+
+        if proc_to_terminate is not None and proc_to_terminate.poll() is None:
+            try:
+                proc_to_terminate.terminate()
+            except OSError:
+                pass
+
+            def _force_kill_if_stuck(proc):
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_force_kill_if_stuck, args=(proc_to_terminate,), daemon=True).start()
+
+        return self.get_job(job_id, include_logs=True)
+
+    def _rollback_job_artifacts(self, job):
+        job_root = job.input_dir.parent
+        shutil.rmtree(job_root, ignore_errors=True)
+        with self._lock:
+            job.excel_path = None
+            job.report_path = None
+            job.error_message = ""
+            job.status = "cancelled"
+            job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            job.logs.append("INFO: Обработка отменена. Все созданные временные файлы удалены (откат выполнен).")
 
     def list_jobs(self):
         with self._lock:
@@ -295,7 +489,7 @@ class JobManager:
     def get_download_path(self, job_id, kind):
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or job.status == "cancelled":
                 return None
             if kind == "excel":
                 return job.excel_path if job.excel_path and job.excel_path.is_file() else None
@@ -312,7 +506,7 @@ class JobManager:
             for jid in reversed(self._order)
             if jid != job_id
             and self._jobs.get(jid) is not None
-            and self._jobs[jid].status in ("running", "queued")
+            and self._jobs[jid].status in ("running", "queued", "cancelling")
             and self._order.index(jid) > self._order.index(job_id)
         )
         return queued_ahead
@@ -328,21 +522,83 @@ class JobManager:
                 if stripped not in job.errors:
                     job.errors.append(stripped)
 
-    def _execute_job(self, job_id):
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if not job:
-                return
-            job.status = "running"
-            job.started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-            self._active_job_id = job_id
-
+    def _execute_in_process(self, job):
         original_stdout = sys.stdout
         stream = LiveLogStream(original_stdout, lambda line: self._append_log(job, line))
         sys.stdout = stream
         try:
             self._runner(job.mode, job.input_dir, job.output_dir)
             stream.flush()
+            return 0
+        finally:
+            sys.stdout = original_stdout
+
+    def _execute_in_subprocess(self, job):
+        cmd = self._worker_cmd_builder(job.mode, job.input_dir, job.output_dir)
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(BASE_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        with self._lock:
+            self._active_process = proc
+            cancel_already_requested = job.cancel_requested
+
+        if cancel_already_requested and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    cleaned = raw_line.rstrip("\r\n")
+                    if cleaned:
+                        self._append_log(job, cleaned)
+            return proc.wait()
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            with self._lock:
+                if self._active_process is proc:
+                    self._active_process = None
+
+    def _execute_job(self, job_id):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job.cancel_requested or job.status == "cancelled":
+                return
+            job.status = "running"
+            job.started_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            self._active_job_id = job_id
+
+        try:
+            if self._runner is not None:
+                exit_code = self._execute_in_process(job)
+            else:
+                exit_code = self._execute_in_subprocess(job)
+
+            with self._lock:
+                was_cancelled = job.cancel_requested
+
+            if was_cancelled:
+                self._rollback_job_artifacts(job)
+                return
+
             excel_files = sorted(
                 p for p in job.output_dir.glob("*.xlsx")
                 if not p.name.startswith("~$")
@@ -352,20 +608,23 @@ class JobManager:
                 job.excel_path = excel_files[-1] if excel_files else None
                 job.report_path = txt_files[-1] if txt_files else None
                 job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-                if job.excel_path is None and job.errors:
+                if exit_code != 0 or (job.excel_path is None and job.errors):
                     job.status = "error"
-                    job.error_message = job.errors[0]
+                    job.error_message = job.errors[0] if job.errors else f"Процесс завершился с кодом {exit_code}"
                 else:
                     job.status = "done"
         except Exception as exc:
-            stream.flush()
+            with self._lock:
+                was_cancelled = job.cancel_requested
+            if was_cancelled:
+                self._rollback_job_artifacts(job)
+                return
             self._append_log(job, f"ERR: {exc}")
             with self._lock:
                 job.status = "error"
                 job.error_message = str(exc)
                 job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
         finally:
-            sys.stdout = original_stdout
             with self._lock:
                 if self._active_job_id == job_id:
                     self._active_job_id = None
@@ -386,7 +645,6 @@ def build_handler(job_manager, static_dir=STATIC_DIR):
 
     class WebAppHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
-            # Keep server console clean
             pass
 
         def _send_json(self, payload, status=HTTPStatus.OK):
@@ -464,6 +722,14 @@ def build_handler(job_manager, static_dir=STATIC_DIR):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
 
+            match_cancel = re.fullmatch(r"/api/jobs/([A-Za-z0-9_-]+)/cancel", path)
+            if match_cancel:
+                job_id = match_cancel.group(1)
+                job_data = job_manager.cancel_job(job_id)
+                if not job_data:
+                    return self._send_json({"error": "Задача не найдена"}, status=HTTPStatus.NOT_FOUND)
+                return self._send_json(job_data, status=HTTPStatus.OK)
+
             if path != "/api/jobs":
                 return self._send_json({"error": "Неизвестный endpoint"}, status=HTTPStatus.NOT_FOUND)
 
@@ -508,7 +774,7 @@ def get_local_ip():
         return "127.0.0.1"
 
 
-def create_server(host="0.0.0.0", port=8000, runs_dir=RUNS_DIR, runner=run_mode_isolated):
+def create_server(host="0.0.0.0", port=8000, runs_dir=RUNS_DIR, runner=None):
     job_manager = JobManager(runs_dir=runs_dir, runner=runner, start_worker=True)
     handler = build_handler(job_manager)
     httpd = ThreadingHTTPServer((host, port), handler)

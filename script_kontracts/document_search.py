@@ -149,11 +149,14 @@ def describe_document_problem(matched_files, protocol_files, contract_files):
     return message
 
 
-def find_document_pair(notice_number, files_dir=FILES_DIR):
+def find_document_pair(notice_number, files_dir=FILES_DIR, allow_missing_protocol=False):
     matched_files, protocol_files, contract_files = find_document_files(notice_number, files_dir)
 
     if not matched_files:
         return None
+
+    if allow_missing_protocol and len(contract_files) == 1 and len(protocol_files) == 0:
+        return None, contract_files[0]
 
     if len(protocol_files) != 1 or len(contract_files) != 1:
         problem = describe_document_problem(matched_files, protocol_files, contract_files)
