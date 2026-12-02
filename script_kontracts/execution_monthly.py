@@ -1,5 +1,6 @@
 import copy
 from dataclasses import dataclass
+from weakref import WeakKeyDictionary
 
 from excel_layout import (
     EXECUTION_COLUMN_MAP,
@@ -25,7 +26,40 @@ PUBLIC_SOURCE_FIELDS = {
 }
 
 SMALL_EIS_PRICE_DIFF_RATIO = 0.01
+STAGE_AMOUNT_TOLERANCE = 0.005
 EXECUTION_FONT_SIZE = 11
+MISSING_CONTRACT_MARKERS = {"не найдено"}
+_FALLBACK_CONTRACT_ROWS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def normalize_contract_identifier(value):
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.casefold() in MISSING_CONTRACT_MARKERS:
+        return None
+    if text.casefold().startswith("ошибка"):
+        return None
+
+    return text
+
+
+def get_fallback_contract_identifier(data, notice_number=None):
+    candidates = (
+        data.get("Номер реестровой записи контракта"),
+        notice_number,
+        data.get("Номер извещения"),
+        data.get("URL страницы"),
+    )
+    for candidate in candidates:
+        normalized = normalize_contract_identifier(candidate)
+        if normalized:
+            return normalized
+
+    return None
 
 
 @dataclass
@@ -64,7 +98,7 @@ def build_execution_rows(public_sheet, public_row, data, public_values_sheet=Non
         ),
         "Поставщик": data.get("Поставщик"),
         "Дата контракта": data.get("Дата заключения контракта"),
-        "Номер контракта": data.get("Номер контракта"),
+        "Номер контракта": normalize_contract_identifier(data.get("Номер контракта")),
         "МНН": get_public_field(public_sheet, public_row, "МНН", public_values_sheet),
         "Цена за ед. товара, руб.": unit_price,
     }
@@ -95,7 +129,6 @@ def build_execution_rows(public_sheet, public_row, data, public_values_sheet=Non
         row["Срок предоставления документов в ЕИС"] = document_date
         stage_rows.append(row)
 
-    apply_contract_price_to_single_execution_row(stage_rows, execution_contract_price)
     apply_eis_price_to_execution_rows(stage_rows, execution_contract_price, amount_unit_price, data)
     return stage_rows
 
@@ -127,25 +160,21 @@ def apply_eis_price_to_execution_rows(rows, execution_contract_price, unit_price
         and word_price > 0
         and abs(eis_price - word_price) / word_price < SMALL_EIS_PRICE_DIFF_RATIO
     ):
-        rows[0]["Цена за ед. товара, руб."] = normalize_number_for_excel(
+        updated_unit_price = normalize_number_for_excel(
             round(execution_contract_price / current_quantity, 2)
         )
-        rows[0]["Сумма ГК/этапа к оплате, руб."] = normalize_number_for_excel(round(execution_contract_price, 2))
+        rows[0]["Цена за ед. товара, руб."] = updated_unit_price
+        rows[0]["Сумма ГК/этапа к оплате, руб."] = calculate_stage_amount(
+            current_quantity, updated_unit_price
+        )
         return
 
     if unit_price is None or unit_price <= 0:
         return
 
-    quantity = execution_contract_price / unit_price
-    rows[0]["Кол-во товара"] = normalize_number_for_excel(round(quantity, 4))
-    rows[0]["Сумма ГК/этапа к оплате, руб."] = normalize_number_for_excel(round(execution_contract_price, 2))
-
-
-def apply_contract_price_to_single_execution_row(rows, execution_contract_price):
-    if len(rows) != 1 or execution_contract_price is None:
-        return
-
-    rows[0]["Сумма ГК/этапа к оплате, руб."] = normalize_number_for_excel(round(execution_contract_price, 2))
+    quantity = normalize_number_for_excel(round(execution_contract_price / unit_price, 4))
+    rows[0]["Кол-во товара"] = quantity
+    rows[0]["Сумма ГК/этапа к оплате, руб."] = calculate_stage_amount(quantity, unit_price)
 
 
 def calculate_stage_amount(quantity, unit_price):
@@ -175,9 +204,10 @@ def build_stage_amount_warnings(rows, data):
 
     for row in rows:
         stage_title = row.get("_stage_title", "этап")
-        amount = get_number_value(row, "Сумма ГК/этапа к оплате, руб.")
         quantity = get_number_value(row, "Кол-во товара")
         unit_price = get_number_value(row, "Цена за ед. товара, руб.")
+        # Excel column F is always written as =G*H, so validate the actual formula result.
+        amount = calculate_stage_amount(quantity, unit_price)
 
         if amount is None:
             missing = []
@@ -196,10 +226,11 @@ def build_stage_amount_warnings(rows, data):
         return warnings
 
     stages_total = round(sum(amounts), 2)
-    if abs(stages_total - contract_price) > 1:
+    expected_price = round(contract_price, 2)
+    if abs(stages_total - expected_price) > STAGE_AMOUNT_TOLERANCE:
         warnings.append(
             "Исп по мес: сумма этапов "
-            f"{format_number(stages_total)} не равна цене контракта {format_number(contract_price)}"
+            f"{format_number(stages_total)} не равна цене контракта {format_number(expected_price)}"
         )
 
     return warnings
@@ -224,6 +255,11 @@ def get_public_field(public_sheet, row, field, public_values_sheet=None):
 
 
 def get_unit_prices(public_sheet, row, data, public_values_sheet=None):
+    direct_unit_price = get_number_value(data, "Цена за ед. по ГК")
+    if direct_unit_price is not None and direct_unit_price > 0:
+        normalized = normalize_number_for_excel(direct_unit_price)
+        return normalized, normalized
+
     for header in ("Цена за ед. по ГК", "Цена за ед. по ТЗ"):
         try:
             value = get_public_value(public_sheet, row, header, public_values_sheet)
@@ -244,8 +280,19 @@ def get_unit_prices(public_sheet, row, data, public_values_sheet=None):
     return None, None
 
 
-def find_execution_target_rows(sheet, columns, contract_number, rows_count):
-    existing_rows = find_existing_contract_rows(sheet, columns, contract_number)
+def find_execution_target_rows(
+    sheet,
+    columns,
+    contract_number,
+    rows_count,
+    fallback_identifier=None,
+):
+    existing_rows = find_existing_contract_rows(
+        sheet,
+        columns,
+        contract_number,
+        fallback_identifier=fallback_identifier,
+    )
     target_rows = []
     start_row = max(existing_rows) + 1 if existing_rows else 2
 
@@ -264,20 +311,31 @@ def find_execution_target_rows(sheet, columns, contract_number, rows_count):
     return target_rows, existing_rows
 
 
-def find_existing_contract_rows(sheet, columns, contract_number):
-    if not contract_number or "Номер контракта" not in columns:
+def find_existing_contract_rows(sheet, columns, contract_number, fallback_identifier=None):
+    if "Номер контракта" not in columns:
         return []
 
     column = columns["Номер контракта"]
-    contract_number = str(contract_number).strip()
-    rows = []
+    normalized_contract = normalize_contract_identifier(contract_number)
+    if normalized_contract:
+        rows = []
+        for row in range(2, sheet.max_row + 1):
+            current_value = normalize_contract_identifier(sheet[f"{column}{row}"].value)
+            if current_value == normalized_contract:
+                rows.append(row)
+        return rows
 
-    for row in range(2, sheet.max_row + 1):
-        current_value = str(sheet[f"{column}{row}"].value or "").strip()
-        if current_value == contract_number:
-            rows.append(row)
+    normalized_fallback = normalize_contract_identifier(fallback_identifier)
+    if normalized_fallback:
+        saved_rows = _FALLBACK_CONTRACT_ROWS.get(sheet, {}).get(normalized_fallback, [])
+        return [
+            row
+            for row in saved_rows
+            if 2 <= row <= sheet.max_row
+            and normalize_contract_identifier(sheet[f"{column}{row}"].value) is None
+        ]
 
-    return rows
+    return []
 
 
 def find_first_empty_execution_row(sheet, columns, reserved_rows=None, start_row=2):
@@ -399,6 +457,7 @@ def write_execution_by_month(
     public_values_sheet=None,
     execution_values_sheet=None,
     apply_changes=True,
+    notice_number=None,
 ):
     columns, warnings = build_execution_columns(execution_sheet)
     if warnings:
@@ -409,11 +468,16 @@ def write_execution_by_month(
         return ExecutionMonthlyResult(False, [], ["Исп по мес: не найдены этапы поставки"], 0)
 
     warnings.extend(build_stage_amount_warnings(rows, data))
+    contract_number = normalize_contract_identifier(data.get("Номер контракта"))
+    fallback_identifier = (
+        None if contract_number else get_fallback_contract_identifier(data, notice_number)
+    )
     target_rows, existing_rows = find_execution_target_rows(
         execution_sheet,
         columns,
-        data.get("Номер контракта"),
+        contract_number,
         len(rows),
+        fallback_identifier=fallback_identifier,
     )
 
     changed = False
@@ -461,5 +525,8 @@ def write_execution_by_month(
                 changes,
                 apply_changes,
             ) or changed
+
+    if apply_changes and contract_number is None and fallback_identifier:
+        _FALLBACK_CONTRACT_ROWS.setdefault(execution_sheet, {})[fallback_identifier] = list(target_rows)
 
     return ExecutionMonthlyResult(changed, changes, warnings, len(rows))

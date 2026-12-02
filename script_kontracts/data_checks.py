@@ -53,8 +53,22 @@ class CheckInfo:
         return False
 
 
+MISSING_VALUE_MARKERS = {"не найдено"}
+
+
 def is_filled_value(value):
-    return value is not None and value != '' and not str(value).startswith('Ошибка')
+    if value is None:
+        return False
+
+    text = str(value).strip()
+    if not text:
+        return False
+    if text.startswith("Ошибка"):
+        return False
+    if text.casefold() in MISSING_VALUE_MARKERS:
+        return False
+
+    return True
 
 
 def validate_data(data, verbose=False):

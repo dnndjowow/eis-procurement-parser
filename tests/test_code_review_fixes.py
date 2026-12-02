@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from docx import Document
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 KONTRACTS_DIR = ROOT_DIR / "script_kontracts"
@@ -433,6 +433,299 @@ class CodeReviewRegressionTests(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("не сходится цена контракта", warnings[0])
         self.assertIn("95500", warnings[0])
+
+    # ---- Review round 2 (проверка.md): 8 regression tests ----
+
+    def test_review2_1_contract_price_dot_thousands_matches_space_thousands(self):
+        from docx_parser.contract import parse_contract, parse_spec_number
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dot_path = Path(tmp_dir) / "dot_price.docx"
+            space_path = Path(tmp_dir) / "space_price.docx"
+
+            doc_dot = Document()
+            doc_dot.add_paragraph("2.1. Цена Контракта составляет 1.234.567,89 рублей, в том числе НДС.")
+            doc_dot.save(dot_path)
+
+            doc_space = Document()
+            doc_space.add_paragraph("2.1. Цена Контракта составляет 1 234 567,89 рублей, в том числе НДС.")
+            doc_space.save(space_path)
+
+            res_dot = parse_contract(str(dot_path))
+            res_space = parse_contract(str(space_path))
+
+        self.assertEqual(res_dot["contract_terms"]["Цена контракта"], "1234567,89")
+        self.assertEqual(
+            res_dot["contract_terms"]["Цена контракта"],
+            res_space["contract_terms"]["Цена контракта"],
+        )
+        self.assertEqual(parse_spec_number("1.234.567,89"), 1234567.89)
+        self.assertEqual(parse_spec_number("123,456"), 123.456)
+
+    def test_review2_2_contracts_without_number_do_not_overwrite_in_execution_monthly(self):
+        import data_checks
+        import eis
+        import execution_monthly
+
+        # 1. Missing contract number in EIS HTML becomes None and "Не найдено" is not filled
+        html = '<html><body><span class="section__title">Номер контракта</span></body></html>'
+        fake_response = mock.Mock(text=html, url="https://zakupki.gov.ru/card")
+        fake_response.raise_for_status.return_value = None
+        fake_session = mock.Mock()
+        fake_session.get.return_value = fake_response
+        with mock.patch.object(eis, "get_eis_session", return_value=fake_session):
+            parsed_eis = eis.parse_eis_page("https://zakupki.gov.ru/card")
+        self.assertIsNone(parsed_eis["eis"]["Номер контракта"])
+        self.assertFalse(data_checks.is_filled_value("Не найдено"))
+        self.assertFalse(data_checks.is_filled_value(None))
+
+        # 2. Two different contracts without number keep both stage sets on исп_по_мес
+        wb = Workbook()
+        pub = wb.active
+        pub.title = "2027 год"
+        pub["A1"] = "МНН закупаемого лекарственного препарата"
+        pub["B1"] = "Нормативно-правовой акт, в рамках которого осуществляется централизованная закупка лекарственных препаратов"
+        pub["C1"] = "Цена за ед. по ГК"
+        pub["A2"], pub["B2"], pub["C2"] = "Инсулин", "1416", 100
+        pub["A3"], pub["B3"], pub["C3"] = "Метформин", "1416", 50
+
+        exec_ws = wb.create_sheet("исп_по_мес")
+        for field, col in execution_monthly.EXECUTION_COLUMN_MAP.items():
+            exec_ws[f"{col}1"] = execution_monthly.EXECUTION_FIELD_ALIASES[field][0]
+
+        data1 = {
+            "Поставщик": "ООО Альфа",
+            "Дата заключения контракта": date(2027, 1, 10),
+            "Номер контракта": "Не найдено",
+            "Номер реестровой записи контракта": "1111111111111111111",
+            "Цена контракта": 1000,
+            "Общее количество товара": 10,
+            "Количество товара по I этапу": 10,
+            "Срок поставки по I этапу": date(2027, 4, 1),
+        }
+        data2 = {
+            "Поставщик": "ООО Бета",
+            "Дата заключения контракта": date(2027, 1, 12),
+            "Номер контракта": "Не найдено",
+            "Номер реестровой записи контракта": "2222222222222222222",
+            "Цена контракта": 500,
+            "Общее количество товара": 10,
+            "Количество товара по I этапу": 10,
+            "Срок поставки по I этапу": date(2027, 5, 1),
+        }
+
+        execution_monthly.write_execution_by_month(
+            exec_ws, pub, 2, data1, apply_changes=True, notice_number="0873400003926000001"
+        )
+        execution_monthly.write_execution_by_month(
+            exec_ws, pub, 3, data2, apply_changes=True, notice_number="0873400003926000002"
+        )
+
+        suppliers = [exec_ws[f"B{r}"].value for r in range(2, exec_ws.max_row + 1)]
+        self.assertEqual(suppliers, ["ООО Альфа", "ООО Бета"])
+        self.assertIsNone(exec_ws["D2"].value)
+        self.assertIsNone(exec_ws["D3"].value)
+
+    def test_review2_3_execution_monthly_uses_updated_unit_price_not_stale_cache(self):
+        import execution_monthly
+        import journal_register
+
+        wb = Workbook()
+        pub = wb.active
+        pub.title = "2027 год"
+        pub["A1"] = "МНН закупаемого лекарственного препарата"
+        pub["B1"] = "Цена контракта"
+        pub["C1"] = "Общее количество товара"
+        pub["D1"] = "Цена за ед. по ГК"
+        pub["A2"], pub["B2"], pub["C2"], pub["D2"] = "Препарат", 100, 10, 10
+
+        # Simulate stale data_only values sheet loaded before write_data_to_row updated D2 from 8 -> 10
+        wb_values = Workbook()
+        pub_values = wb_values.active
+        pub_values.title = "2027 год"
+        pub_values["A1"], pub_values["B1"], pub_values["C1"], pub_values["D1"] = (
+            pub["A1"].value, pub["B1"].value, pub["C1"].value, pub["D1"].value
+        )
+        pub_values["A2"], pub_values["B2"], pub_values["C2"], pub_values["D2"] = "Препарат", 80, 10, 8
+
+        self.assertEqual(journal_register.get_public_value(pub, 2, "Цена за ед. по ГК", pub_values), 10)
+
+        # Also check formula cell whose inputs changed vs stale cache
+        pub["D3"] = "=B3/C3"
+        pub["B3"] = 100
+        pub["C3"] = 10
+        pub_values["D3"] = 8
+        pub_values["B3"] = 80
+        pub_values["C3"] = 10
+        self.assertEqual(journal_register.get_public_value(pub, 3, "Цена за ед. по ГК", pub_values), 10)
+
+        exec_ws = wb.create_sheet("исп_по_мес")
+        for field, col in execution_monthly.EXECUTION_COLUMN_MAP.items():
+            exec_ws[f"{col}1"] = execution_monthly.EXECUTION_FIELD_ALIASES[field][0]
+
+        data = {
+            "Поставщик": "ООО Тест",
+            "Номер контракта": "ГК-10",
+            "Цена контракта": 100,
+            "Общее количество товара": 10,
+            "Количество товара по I этапу": 10,
+            "Срок поставки по I этапу": date(2027, 6, 1),
+        }
+        res = execution_monthly.write_execution_by_month(
+            exec_ws, pub, 2, data, public_values_sheet=pub_values, apply_changes=True
+        )
+        self.assertEqual(exec_ws["H2"].value, 10)
+        self.assertEqual(exec_ws["G2"].value, 10)
+        self.assertEqual(res.warnings, [])
+
+    def test_review2_4_web_history_limit_never_evicts_queued_or_running_jobs(self):
+        import web_app.server as web_server
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            manager = web_server.JobManager(runs_dir=tmp_dir, start_worker=False)
+            created_ids = []
+            for idx in range(web_server.MAX_HISTORY_JOBS + 3):
+                job = manager.create_job("zakupki", [(f"file_{idx}.xlsx", b"dummy")])
+                created_ids.append(job.id)
+
+            # All 28 queued jobs must remain in registry and accessible
+            self.assertEqual(len(manager.list_jobs()), web_server.MAX_HISTORY_JOBS + 3)
+            for jid in created_ids:
+                self.assertIsNotNone(manager.get_job(jid))
+
+            # Mark 27 jobs finished -> oldest 2 finished are evicted, remaining 25 finished + 1 queued kept
+            with manager._lock:
+                for jid in created_ids[:27]:
+                    manager._jobs[jid].status = "done"
+                manager._prune_history_locked()
+
+            self.assertIsNotNone(manager.get_job(created_ids[-1]))  # still queued
+            self.assertIsNone(manager.get_job(created_ids[0]))      # oldest finished evicted
+            self.assertIsNone(manager.get_job(created_ids[1]))      # second oldest finished evicted
+            self.assertEqual(len(manager.list_jobs()), web_server.MAX_HISTORY_JOBS + 1)
+
+    def test_review2_5_extract_notices_checks_text_fallback_per_block(self):
+        html = """
+        <div class="search-registry-entry-block">
+            <span>Извещение № 0873400003926000111</span>
+        </div>
+        <div class="search-registry-entry-block">
+            <span>Извещение № 0873400003926000222</span>
+        </div>
+        """
+        notices = zakupki_eis.extract_notices_from_search_html(html)
+        self.assertEqual(notices, ["0873400003926000111", "0873400003926000222"])
+
+        fake_resp = mock.Mock(text=html)
+        with mock.patch.object(zakupki_eis, "fetch_response", return_value=fake_resp):
+            with self.assertRaises(ValueError) as ctx:
+                zakupki_eis.find_notice_by_ikz("261770708389377070100100010010000244")
+        self.assertIn("несколько извещений", str(ctx.exception))
+
+    def test_review2_6_single_stage_rounding_mismatch_detected_against_formula(self):
+        import execution_monthly
+
+        wb = Workbook()
+        pub = wb.active
+        pub.title = "2027 год"
+        pub["A1"] = "МНН закупаемого лекарственного препарата"
+        pub["B1"] = "Цена за ед. по ГК"
+        pub["A2"] = "Препарат"
+        pub["B2"] = None  # Empty unit price -> calculated as round(100 / 3, 2) = 33.33
+
+        exec_ws = wb.create_sheet("исп_по_мес")
+        for field, col in execution_monthly.EXECUTION_COLUMN_MAP.items():
+            exec_ws[f"{col}1"] = execution_monthly.EXECUTION_FIELD_ALIASES[field][0]
+
+        data = {
+            "Поставщик": "ООО Тест",
+            "Номер контракта": "ГК-100",
+            "Цена контракта": 100,
+            "Общее количество товара": 3,
+            "Количество товара по I этапу": 3,
+            "Срок поставки по I этапу": date(2027, 6, 1),
+        }
+
+        res = execution_monthly.write_execution_by_month(exec_ws, pub, 2, data, apply_changes=True)
+        self.assertEqual(exec_ws["G2"].value, 3)
+        self.assertEqual(exec_ws["H2"].value, 33.33)
+        self.assertEqual(exec_ws["F2"].value, "=G2*H2")
+        self.assertTrue(
+            any("99,99" in w and "100" in w for w in res.warnings),
+            f"Ожидалось предупреждение о расхождении 99,99 vs 100, получено: {res.warnings}",
+        )
+
+    def test_review2_7_weekly_report_handles_cell_with_only_bottom_border(self):
+        import contextlib
+        import io
+        from openpyxl.styles import Border, Side
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            input_dir = tmp / "input"
+            output_dir = tmp / "output"
+            input_dir.mkdir()
+            output_dir.mkdir()
+
+            template_path = ROOT_DIR / "templates" / "weekly_report_template.xlsx"
+            tpl = load_workbook(template_path)
+
+            src_wb = Workbook()
+            ws27 = src_wb.active
+            ws27.title = "2027 год"
+            headers27 = [tpl["2027"].cell(1, c).value for c in range(1, tpl["2027"].max_column + 1)]
+            for idx, h in enumerate(headers27, start=1):
+                ws27.cell(1, idx, value=h)
+            ws27.cell(2, 1, value="2027")
+            ws27.cell(2, 2, value="IKZ-27-SINGLE-BORDER")
+            ws27.cell(2, 3, value="0873400003927000123")
+            ws27.cell(2, 6, value="545")
+            # Border with ONLY bottom side set; left/right/top are None
+            ws27.cell(2, 2).border = Border(left=None, right=None, top=None, bottom=Side(style="thin"))
+            src_wb.save(input_dir / "Публикация_тест.xlsx")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = main_file_report.main(
+                    input_dir=input_dir,
+                    output_dir=output_dir,
+                    report_date=date(2026, 12, 2),
+                )
+
+            self.assertIsNotNone(result.output_excel_path)
+            self.assertTrue(result.output_excel_path.exists())
+
+            out_wb = load_workbook(result.output_excel_path)
+            target_ws = out_wb["2027"]
+            self.assertEqual(target_ws.cell(2, 2).value, "IKZ-27-SINGLE-BORDER")
+            self.assertEqual(target_ws.cell(2, 2).border.bottom.style, "thin")
+
+    def test_review2_8_web_banner_handles_partial_errors_with_excel(self):
+        import web_app.server as web_server
+
+        app_js = (ROOT_DIR / "web_app" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("job.errors_count", app_js)
+        self.assertIn("hasPartialErrors", app_js)
+        self.assertIn("Файл сформирован частично", app_js)
+
+        def partial_error_runner(mode, input_dir, output_dir):
+            print("OK 0873400003926001001: записано")
+            print("ERR 0873400003926001002: не удалось обработать документ")
+            (Path(output_dir) / "result.xlsx").write_bytes(b"fake-xlsx")
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            manager = web_server.JobManager(
+                runs_dir=tmp_dir,
+                runner=partial_error_runner,
+                start_worker=False,
+            )
+            job = manager.create_job("kontracts", [("test.xlsx", b"dummy")])
+            manager._execute_job(job.id)
+            payload = manager.get_job(job.id, include_logs=True)
+            self.assertEqual(payload["status"], "done")
+            self.assertTrue(payload["has_excel"])
+            self.assertEqual(payload["errors_count"], 1)
+            self.assertEqual(payload["warnings_count"], 0)
 
 
 if __name__ == "__main__":

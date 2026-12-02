@@ -119,7 +119,10 @@ def merge_data(eis_data, protocol_data, contract_data):
     result.update(contract_data.get("contract_terms", {}))
     result.update(protocol_data.get("ppiop", {}))
 
-    eis_fields = dict(eis_data.get("eis", {}))
+    eis_fields = {
+        key: (None if isinstance(val, str) and val.strip().casefold() == "не найдено" else val)
+        for key, val in eis_data.get("eis", {}).items()
+    }
     eis_contract_price = eis_fields.pop("Цена контракта", None)
     result.update(eis_fields)
     apply_eis_price_control(result, eis_contract_price)
@@ -627,6 +630,7 @@ def process_notice(
         public_values_sheet=primary_target.values_sheet,
         execution_values_sheet=execution_values_sheet,
         apply_changes=write_enabled,
+        notice_number=notice_number,
     )
 
     publication_warnings = target_warnings[:]

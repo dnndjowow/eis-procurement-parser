@@ -609,6 +609,19 @@ body {
   border-color: var(--err-border);
 }
 
+.result-banner.warning {
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.result-banner.warning .result-banner-title {
+  color: #92400e;
+}
+
+.result-banner.warning .result-banner-sub {
+  color: #b45309;
+}
+
 .result-banner.cancelled {
   background: var(--surface-muted);
   border-color: var(--border-strong);

@@ -245,10 +245,19 @@ def normalize_price_amount(amount: str, kopecks: str = "") -> str:
     return f"{rubles},{cents}" if rubles else ""
 
 
+MONEY_AMOUNT_PATTERN = (
+    r"(?:"
+    r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"
+    r"|\d{1,3}(?:,\d{3})+\.\d{1,2}"
+    r"|\d[\d\s\u202f]*(?:[,.]\d{1,2})?"
+    r")"
+)
+
+
 def extract_money_amounts(text: str) -> List[str]:
     amounts = []
     pattern = re.compile(
-        r"(\d[\d\s\u202f]*(?:[,.]\d{1,2})?)"
+        rf"({MONEY_AMOUNT_PATTERN})"
         r"(?:\s*\([^)]*\))?\s*руб(?:\.|ля|лей)?"
         r"(?:\s*(\d{1,2})\s*коп)?",
         flags=re.IGNORECASE,
@@ -272,10 +281,19 @@ def parse_spec_number(value: str):
         return None
     # Handle spaces accidentally placed right after decimal comma/dot, e.g. "7 209, 06724989775"
     text = re.sub(r"([,.])\s+(?=\d)", r"\1", text)
-    match = re.search(r"\d[\d\s\u202f]*(?:[,.]\d+)?", text)
+    match = re.search(
+        r"\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}(?:,\d+)?|\d{1,3}(?:,\d{3})+\.\d+|\d[\d\s\u202f]*(?:[,.]\d+)?",
+        text,
+    )
     if not match:
         return None
-    raw = match.group(0).replace(" ", "").replace("\u202f", "").replace(",", ".")
+    raw = match.group(0).replace(" ", "").replace("\u202f", "")
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?", raw):
+        raw = raw.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+\.\d+", raw):
+        raw = raw.replace(",", "")
+    else:
+        raw = raw.replace(",", ".")
     number = float(raw)
     return int(number) if number.is_integer() else number
 
@@ -294,22 +312,19 @@ def extract_contract_price_from_text(text: str) -> str:
 
     patterns = [
         re.compile(
-            r"цен[аы]\s+контракта\s+составляет\s+"
-            r"(\d[\d\s\u202f]*(?:[,.]\d{1,2})?)"
+            rf"цен[аы]\s+контракта\s+составляет\s+({MONEY_AMOUNT_PATTERN})"
             r"(?:\s*\([^)]*\))?\s*руб(?:\.|ля|лей)?"
             r"(?:\s*(\d{1,2})\s*коп)?",
             flags=re.IGNORECASE,
         ),
         re.compile(
-            r"цен[аы]\s+контракта\s+"
-            r"(\d[\d\s\u202f]*(?:[,.]\d{1,2})?)"
+            rf"цен[аы]\s+контракта\s+({MONEY_AMOUNT_PATTERN})"
             r"(?:\s*\([^)]*\))?\s*руб(?:\.|ля|лей)?"
             r"(?:\s*(\d{1,2})\s*коп)?",
             flags=re.IGNORECASE,
         ),
         re.compile(
-            r"цена\s+.*?составляет\s+"
-            r"(\d[\d\s\u202f]*(?:[,.]\d{1,2})?)"
+            rf"цена\s+.*?составляет\s+({MONEY_AMOUNT_PATTERN})"
             r"(?:\s*\([^)]*\))?\s*руб(?:\.|ля|лей)?"
             r"(?:\s*(\d{1,2})\s*коп)?",
             flags=re.IGNORECASE,

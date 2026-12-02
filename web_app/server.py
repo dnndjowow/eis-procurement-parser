@@ -400,15 +400,28 @@ class JobManager:
         with self._lock:
             self._jobs[job_id] = job
             self._order.insert(0, job_id)
-            if len(self._order) > MAX_HISTORY_JOBS:
-                for old_id in self._order[MAX_HISTORY_JOBS:]:
-                    old_job = self._jobs.pop(old_id, None)
-                    if old_job and old_job.status in ("done", "error", "cancelled"):
-                        shutil.rmtree(old_job.input_dir.parent, ignore_errors=True)
-                self._order = self._order[:MAX_HISTORY_JOBS]
+            self._prune_history_locked()
 
         self._queue.put(job_id)
         return job
+
+    def _prune_history_locked(self):
+        """Evict only finished jobs beyond MAX_HISTORY_JOBS; never drop active or queued jobs."""
+        finished_statuses = ("done", "error", "cancelled")
+        finished_count = 0
+        kept_order = []
+        for existing_id in self._order:
+            existing_job = self._jobs.get(existing_id)
+            if existing_job is None:
+                continue
+            if existing_job.status in finished_statuses:
+                finished_count += 1
+                if finished_count > MAX_HISTORY_JOBS:
+                    self._jobs.pop(existing_id, None)
+                    shutil.rmtree(existing_job.input_dir.parent, ignore_errors=True)
+                    continue
+            kept_order.append(existing_id)
+        self._order = kept_order
 
     def cancel_job(self, job_id):
         """Cancel a queued or running job and roll back all generated files transactionally."""
@@ -431,6 +444,7 @@ class JobManager:
                 job.report_path = None
                 job.logs.append("INFO: Задача отменена до запуска — временные файлы удалены (откат выполнен).")
                 job_root = job.input_dir.parent
+                self._prune_history_locked()
             else:
                 job.status = "cancelling"
                 job.logs.append("INFO: Запрошена отмена — останавливаем процесс и откатываем изменения...")
@@ -468,6 +482,7 @@ class JobManager:
             job.error_message = ""
             job.status = "cancelled"
             job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            self._prune_history_locked()
             job.logs.append("INFO: Обработка отменена. Все созданные временные файлы удалены (откат выполнен).")
 
     def list_jobs(self):
@@ -613,6 +628,7 @@ class JobManager:
                     job.error_message = job.errors[0] if job.errors else f"Процесс завершился с кодом {exit_code}"
                 else:
                     job.status = "done"
+                self._prune_history_locked()
         except Exception as exc:
             with self._lock:
                 was_cancelled = job.cancel_requested
@@ -624,6 +640,7 @@ class JobManager:
                 job.status = "error"
                 job.error_message = str(exc)
                 job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+                self._prune_history_locked()
         finally:
             with self._lock:
                 if self._active_job_id == job_id:

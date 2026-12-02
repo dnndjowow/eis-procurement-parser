@@ -269,11 +269,13 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
         if not contract_number:
             contract_number = soup.find(lambda tag: tag.name == 'span' and 'Номер контракта' in tag.text)
         
-        contract_number_value = "Не найдено"
+        contract_number_value = None
         if contract_number:
             contract_info = contract_number.find_next('span', class_='section__info')
             if contract_info:
-                contract_number_value = contract_info.text.strip()
+                cleaned_contract_number = contract_info.text.strip()
+                if cleaned_contract_number and cleaned_contract_number.casefold() != "не найдено":
+                    contract_number_value = cleaned_contract_number
 
         # 5. Информация о поставщиках
         supplier_name = "Не найдено"

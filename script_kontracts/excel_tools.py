@@ -502,6 +502,48 @@ def get_compare_cell_value(cell, values_sheet=None):
     return cell.value
 
 
+CELL_REF_PATTERN = re.compile(r"(?<![A-Za-z0-9_!])\$?([A-Z]{1,3})\$?(\d+)(?![A-Za-z0-9_(:])")
+
+
+def _cell_values_differ(live_value, cached_value):
+    if live_value == cached_value:
+        return False
+    if live_value in (None, "") and cached_value in (None, ""):
+        return False
+    try:
+        return abs(to_compare_number(live_value) - to_compare_number(cached_value)) > 1e-9
+    except (TypeError, ValueError):
+        return str(live_value).strip() != str(cached_value).strip()
+
+
+def formula_inputs_changed(cell, values_sheet=None, seen=None):
+    if values_sheet is None:
+        return False
+    formula = cell.value
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return False
+
+    if seen is None:
+        seen = set()
+    if cell.coordinate in seen:
+        return False
+    seen.add(cell.coordinate)
+
+    sheet = cell.parent
+    for col_letters, row_digits in CELL_REF_PATTERN.findall(formula):
+        coord = f"{col_letters}{row_digits}"
+        ref_cell = sheet[coord]
+        if isinstance(ref_cell.value, str) and ref_cell.value.startswith("="):
+            if formula_inputs_changed(ref_cell, values_sheet, seen):
+                return True
+        else:
+            cached_val = values_sheet[coord].value
+            if _cell_values_differ(ref_cell.value, cached_val):
+                return True
+
+    return False
+
+
 def calculate_cell_formula(cell, values_sheet=None, seen=None):
     if seen is None:
         seen = set()
@@ -511,12 +553,50 @@ def calculate_cell_formula(cell, values_sheet=None, seen=None):
 
     seen.add(cell.coordinate)
     formula = cell.value
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return None
 
     sum_value = calculate_sum_formula(formula, cell.parent, values_sheet, seen)
     if sum_value is not None:
         return sum_value
 
+    ref_value = calculate_cell_ref_formula(formula, cell.parent, values_sheet, seen)
+    if ref_value is not None:
+        return ref_value
+
     return calculate_simple_formula(formula)
+
+
+def calculate_cell_ref_formula(formula, sheet, values_sheet=None, seen=None):
+    if not CELL_REF_PATTERN.search(formula):
+        return None
+
+    expression = formula.lstrip("=")
+    # Support simple arithmetic expressions with cell references (no function calls/sheet refs)
+    if "!" in expression or re.search(r"[A-Za-z_]+\s*\(", expression):
+        return None
+
+    missing_ref = False
+
+    def replace_ref(match):
+        nonlocal missing_ref
+        coord = f"{match.group(1)}{match.group(2)}"
+        ref_cell = sheet[coord]
+        value = get_formula_reference_value(ref_cell, values_sheet, set(seen or ()))
+        if value in (None, ""):
+            missing_ref = True
+            return "0"
+        try:
+            return repr(float(to_compare_number(value)))
+        except (TypeError, ValueError):
+            missing_ref = True
+            return "0"
+
+    substituted = CELL_REF_PATTERN.sub(replace_ref, expression)
+    if missing_ref:
+        return None
+
+    return calculate_simple_formula("=" + substituted)
 
 
 def calculate_sum_formula(formula, sheet, values_sheet=None, seen=None):
@@ -552,12 +632,11 @@ def calculate_sum_formula(formula, sheet, values_sheet=None, seen=None):
 
 
 def get_formula_reference_value(cell, values_sheet=None, seen=None):
-    if values_sheet is not None:
-        cached_value = values_sheet[cell.coordinate].value
-        if cached_value is not None:
-            return cached_value
-
     if isinstance(cell.value, str) and cell.value.startswith('='):
+        if values_sheet is not None and not formula_inputs_changed(cell, values_sheet):
+            cached_value = values_sheet[cell.coordinate].value
+            if cached_value is not None:
+                return cached_value
         return calculate_cell_formula(cell, values_sheet, seen)
 
     return cell.value

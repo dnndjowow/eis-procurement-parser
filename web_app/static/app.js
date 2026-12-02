@@ -242,11 +242,17 @@
     const isError = job.status === "error";
 
     resultStepBadge.className = `step-badge ${isCancelled ? "cancelled" : isError ? "error" : "done"}`;
-    resultStepBadge.textContent = isCancelled ? "✕" : isError ? "!" : "✓";
+    const errorsCount = job.errors_count ?? 0;
+    const warningsCount = job.warnings_count ?? 0;
+    const hasPartialErrors = !isCancelled && !isError && job.has_excel && errorsCount > 0;
+
+    resultStepBadge.textContent = isCancelled ? "✕" : (isError || hasPartialErrors) ? "!" : "✓";
     resultTitle.textContent = isCancelled
       ? `Отменено (${job.mode_label})`
       : isError
       ? `Ошибка при обработке (${job.mode_label})`
+      : hasPartialErrors
+      ? `Готово с ошибками (${job.mode_label})`
       : `Готово (${job.mode_label})`;
 
     progressBar.className = `progress-bar ${isCancelled ? "cancelled" : isError ? "error" : "done"}`;
@@ -254,11 +260,14 @@
       ? "Задача отменена — выполнен откат"
       : isError
       ? "Обработка завершилась с ошибкой"
+      : hasPartialErrors
+      ? "Обработка завершена частично — по части документов возникли ошибки"
       : "Обработка успешно завершена";
     progressMeta.textContent = job.finished_at ? `Завершено: ${job.finished_at}` : "";
 
     resultBanner.classList.remove("hidden");
     resultBanner.classList.toggle("error", isError);
+    resultBanner.classList.toggle("warning", hasPartialErrors);
     resultBanner.classList.toggle("cancelled", isCancelled);
     if (isCancelled) {
       resultBannerTitle.textContent = "Обработка отменена";
@@ -268,14 +277,25 @@
       resultBannerTitle.textContent = "Не удалось сформировать итоговый файл";
       resultBannerSub.textContent = job.error_message || "Проверьте подробный журнал ниже";
     } else if (job.has_excel) {
-      resultBannerTitle.textContent = `Файл готов: ${job.excel_name}`;
-      resultBannerSub.textContent =
-        job.warnings_count > 0
-          ? `Есть предупреждения (${job.warnings_count}) — проверьте список ниже`
-          : "Ошибок и предупреждений нет";
+      if (errorsCount > 0) {
+        resultBannerTitle.textContent = `Файл сформирован частично: ${job.excel_name}`;
+        resultBannerSub.textContent =
+          warningsCount > 0
+            ? `Есть ошибки (${errorsCount}) и предупреждения (${warningsCount}) — проверьте список ниже`
+            : `Есть ошибки (${errorsCount}) по части документов — проверьте список ниже`;
+      } else if (warningsCount > 0) {
+        resultBannerTitle.textContent = `Файл готов: ${job.excel_name}`;
+        resultBannerSub.textContent = `Есть предупреждения (${warningsCount}) — проверьте список ниже`;
+      } else {
+        resultBannerTitle.textContent = `Файл готов: ${job.excel_name}`;
+        resultBannerSub.textContent = "Ошибок и предупреждений нет";
+      }
     } else {
       resultBannerTitle.textContent = "Обработка завершена, но Excel не создан";
-      resultBannerSub.textContent = "Откройте отчёт (.txt) или журнал, чтобы увидеть причину";
+      resultBannerSub.textContent =
+        errorsCount > 0
+          ? `Возникли ошибки (${errorsCount}) — откройте отчёт (.txt) или журнал`
+          : "Откройте отчёт (.txt) или журнал, чтобы увидеть причину";
     }
 
     if (!isCancelled && job.has_excel) {

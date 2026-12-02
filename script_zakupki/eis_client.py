@@ -90,17 +90,21 @@ def extract_notices_from_search_html(html):
 
     entry_blocks = soup.select(".search-registry-entry-block")
     for block in entry_blocks:
+        block_notices = []
         for link in block.find_all("a", href=True):
             href_match = re.search(r"regNumber=(087\d{16})", link["href"])
             if href_match:
                 notice = href_match.group(1)
-                if notice not in notices:
-                    notices.append(notice)
-        if not notices:
+                if notice not in block_notices:
+                    block_notices.append(notice)
+        if not block_notices:
             for match in re.finditer(r"\b087\d{16}\b", block.get_text(" ")):
                 notice = match.group(0)
-                if notice not in notices:
-                    notices.append(notice)
+                if notice not in block_notices:
+                    block_notices.append(notice)
+        for notice in block_notices:
+            if notice not in notices:
+                notices.append(notice)
 
     if notices or entry_blocks:
         return notices

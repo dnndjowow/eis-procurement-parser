@@ -6,7 +6,9 @@ from openpyxl.styles import PatternFill
 
 from excel_tools import (
     build_header_column_map,
+    calculate_cell_formula,
     CellChange,
+    formula_inputs_changed,
     get_compare_cell_value,
     get_date_value,
     get_number_value,
@@ -244,10 +246,23 @@ def journal_values_are_equal(field_key, old_value, new_value):
 def get_public_value(public_sheet, row, header, public_values_sheet=None):
     column = resolve_column(public_sheet, header)
     cell = public_sheet[f"{column}{row}"]
-    if public_values_sheet is not None:
-        value = public_values_sheet[cell.coordinate].value
-        if value is not None:
-            return value
+    if isinstance(cell.value, str) and cell.value.startswith("="):
+        inputs_changed = (
+            public_values_sheet is not None
+            and formula_inputs_changed(cell, public_values_sheet)
+        )
+        if public_values_sheet is not None and not inputs_changed:
+            cached_value = public_values_sheet[cell.coordinate].value
+            if cached_value is not None:
+                return cached_value
+
+        calculated = calculate_cell_formula(cell, public_values_sheet)
+        if calculated is not None:
+            return calculated
+
+        if public_values_sheet is not None and not inputs_changed:
+            return public_values_sheet[cell.coordinate].value
+        return None
 
     return cell.value
 

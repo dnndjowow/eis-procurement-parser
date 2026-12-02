@@ -198,12 +198,13 @@ def write_rows_to_sheet(
                     cell.fill = copy(NO_FILL)
 
                 if source_style_cell.border and any(
-                    [
-                        source_style_cell.border.left.style,
-                        source_style_cell.border.right.style,
-                        source_style_cell.border.top.style,
-                        source_style_cell.border.bottom.style,
-                    ]
+                    side is not None and side.style
+                    for side in (
+                        source_style_cell.border.left,
+                        source_style_cell.border.right,
+                        source_style_cell.border.top,
+                        source_style_cell.border.bottom,
+                    )
                 ):
                     cell.border = copy(source_style_cell.border)
                 elif fallback and fallback["border"]:
