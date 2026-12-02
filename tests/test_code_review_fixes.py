@@ -310,6 +310,12 @@ class CodeReviewRegressionTests(unittest.TestCase):
             self.assertEqual(res.status, "processed")
             self.assertTrue(any("без протокола" in w for w in res.warnings), res.warnings)
             self.assertTrue(any("без протокола" in line for line in res.missing_field_lines), res.missing_field_lines)
+            # Protocol-only fields must not be duplicated into the "не найдены поля" warning
+            missing_field_warnings = [w for w in res.warnings if w.startswith("не найдены поля")]
+            for w in missing_field_warnings:
+                self.assertNotIn("Дата итогового протокола", w)
+                self.assertNotIn("Кол-во допущенных заявок", w)
+                self.assertNotIn("Цена по протоколу", w)
 
 
 if __name__ == "__main__":

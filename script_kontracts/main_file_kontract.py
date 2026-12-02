@@ -548,6 +548,12 @@ def process_notice(
     fas_result = apply_fas_data(data, notice_number, fas_dir=files_dir)
     filled_fields, total_fields = count_excel_fields(data)
 
+    PROTOCOL_ONLY_FIELDS = {
+        "Дата итогового протокола",
+        "Кол-во допущенных заявок",
+        "Цена по протоколу",
+    }
+
     missing_fields_list = get_missing_fields(data)
     missing_warnings = []
     missing_field_lines = []
@@ -556,6 +562,9 @@ def process_notice(
         missing_warnings.append(proto_warn)
         missing_field_lines.append(f'    - WARN: {proto_warn}')
         print(f'WARN {notice_number}: {proto_warn}')
+        missing_fields_list = [
+            field for field in missing_fields_list if field not in PROTOCOL_ONLY_FIELDS
+        ]
     if missing_fields_list:
         missing_text = ', '.join(missing_fields_list)
         missing_warnings.append(f'не найдены поля (заполнить вручную): {missing_text}')
