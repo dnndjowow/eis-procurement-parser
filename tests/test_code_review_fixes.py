@@ -317,6 +317,98 @@ class CodeReviewRegressionTests(unittest.TestCase):
                 self.assertNotIn("Кол-во допущенных заявок", w)
                 self.assertNotIn("Цена по протоколу", w)
 
+    def test_specification_totals_extracted_and_overwrite_excel_formulas(self):
+        from docx_parser.contract import ContractParser
+        import excel_tools
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            doc_path = Path(tmp_dir) / "spec_contract.docx"
+            doc = Document()
+            table = doc.add_table(rows=5, cols=5)
+            h0 = [
+                "№ п/п",
+                "Цена за единицу измерения Товара, в том числе",
+                "Количество в единицах измерения Товара",
+                "Количество вторичных (потребительских) упаковок",
+                "Количество вторичных (потребительских) упаковок",
+            ]
+            h1 = [
+                "№ п/п",
+                "итого, руб.",
+                "Количество в единицах измерения Товара",
+                "по потребности (на основании столбца 13)",
+                "целых (на основании столбца 13)",
+            ]
+            h2 = ["1", "12", "13", "17", "18"]
+            r3 = ["1", "7 209, 06724989775", "220 050,00", "25 825,05", "25 826"]
+            r4 = ["ИТОГО:", "ИТОГО:", "220 050,00", "25 825,05", "25 826"]
+            for r_idx, row_vals in enumerate((h0, h1, h2, r3, r4)):
+                for c_idx, val in enumerate(row_vals):
+                    table.rows[r_idx].cells[c_idx].text = val
+            doc.save(doc_path)
+
+            parsed = ContractParser(str(doc_path)).parse_specification_totals()
+            self.assertAlmostEqual(parsed["Цена за ед. по ГК"], 7209.06724989775)
+            self.assertEqual(parsed["Количество упаковок по потребности"], 25825.05)
+            self.assertEqual(parsed["Количество целых упаковок"], 25826)
+
+        # Verify Excel formula replacement (including when cached value matches!) and preservation when missing
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "2027 год"
+        ws["A1"] = "Цена за ед. по ГК"
+        ws["B1"] = "кол-во упаковок по потребности"
+        ws["C1"] = "кол-во целых упаковок"
+
+        ws["A2"] = "=AF2/AP2"
+        ws["B2"] = "=AP2/BY2"
+        ws["C2"] = "=_xlfn.CEILING.MATH(AZ2)"
+
+        # Row 2: Word values found -> formulas replaced
+        vals_wb = Workbook()
+        vals_ws = vals_wb.active
+        vals_ws["A2"] = 7209.06724989775
+        vals_ws["B2"] = 25825.05
+        vals_ws["C2"] = 25826
+
+        excel_tools.write_data_to_row(ws, parsed, row=2, values_sheet=vals_ws, apply_changes=True)
+        self.assertAlmostEqual(ws["A2"].value, 7209.06724989775)
+        self.assertEqual(ws["B2"].value, 25825.05)
+        self.assertEqual(ws["C2"].value, 25826)
+
+        # Row 3: Word values NOT found -> formulas kept intact
+        ws["A3"] = "=AF3/AP3"
+        ws["B3"] = "=AP3/BY3"
+        ws["C3"] = "=_xlfn.CEILING.MATH(AZ3)"
+        excel_tools.write_data_to_row(ws, {}, row=3, apply_changes=True)
+        self.assertEqual(ws["A3"].value, "=AF3/AP3")
+        self.assertEqual(ws["B3"].value, "=AP3/BY3")
+        self.assertEqual(ws["C3"].value, "=_xlfn.CEILING.MATH(AZ3)")
+
+        # Multi-year contract keeps identical values across both years
+        wb_my = Workbook()
+        ws26 = wb_my.active
+        ws26.title = "2026 год"
+        ws27 = wb_my.create_sheet("2027 год")
+        targets = [
+            main_file_kontract.NoticeTarget(sheet=ws26, values_sheet=ws26, row=2),
+            main_file_kontract.NoticeTarget(sheet=ws27, values_sheet=ws27, row=2),
+        ]
+        my_data = {
+            "Цена контракта": 300,
+            "Общее количество товара": 20,
+            "Количество товара по I этапу": 10,
+            "Срок поставки по I этапу": date(2026, 6, 1),
+            "Количество товара по II этапу": 10,
+            "Срок поставки по II этапу": date(2027, 6, 1),
+            **parsed,
+        }
+        selected, _ = main_file_kontract.select_publication_targets(my_data, targets)
+        for _, year_data in selected:
+            self.assertAlmostEqual(year_data["Цена за ед. по ГК"], 7209.06724989775)
+            self.assertEqual(year_data["Количество упаковок по потребности"], 25825.05)
+            self.assertEqual(year_data["Количество целых упаковок"], 25826)
+
 
 if __name__ == "__main__":
     unittest.main()

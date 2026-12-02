@@ -266,6 +266,20 @@ def price_to_number(value: str) -> float:
     return float(str(value).replace(" ", "").replace(",", "."))
 
 
+def parse_spec_number(value: str):
+    text = normalize_text(value)
+    if not text or text in {"-", "–"}:
+        return None
+    # Handle spaces accidentally placed right after decimal comma/dot, e.g. "7 209, 06724989775"
+    text = re.sub(r"([,.])\s+(?=\d)", r"\1", text)
+    match = re.search(r"\d[\d\s\u202f]*(?:[,.]\d+)?", text)
+    if not match:
+        return None
+    raw = match.group(0).replace(" ", "").replace("\u202f", "").replace(",", ".")
+    number = float(raw)
+    return int(number) if number.is_integer() else number
+
+
 def select_contract_price_amount(amounts: List[str]) -> str:
     if not amounts:
         return ""
@@ -703,12 +717,109 @@ class ContractParser:
 
         return select_contract_price_amount(amounts)
 
-    def parse_contract_terms(self) -> Dict[str, str]:
-        price = self.extract_contract_price()
-        if price:
-            return {"Цена контракта": price}
+    def parse_specification_totals(self) -> Dict[str, Any]:
+        for table in self.doc.tables:
+            rows = self.extract_table_data(table)
+            if len(rows) < 4:
+                continue
+
+            header_rows = rows[:3]
+            header_text = " ".join(" ".join(row) for row in header_rows).lower()
+            if "цена за единицу измерения товара" not in header_text and "вторичных" not in header_text:
+                continue
+
+            width = max(len(row) for row in header_rows)
+            unit_price_col = None
+            need_pkg_col = None
+            whole_pkg_col = None
+
+            for col in range(width):
+                col_header = " ".join(
+                    header_row[col].lower()
+                    for header_row in header_rows
+                    if len(header_row) > col
+                )
+                if unit_price_col is None and "цена за единицу" in col_header and "итого" in col_header:
+                    unit_price_col = col
+                if need_pkg_col is None and "вторичных" in col_header and "по потребности" in col_header:
+                    need_pkg_col = col
+                if whole_pkg_col is None and "вторичных" in col_header and "целых" in col_header:
+                    whole_pkg_col = col
+
+            if unit_price_col is None and need_pkg_col is None and whole_pkg_col is None:
+                continue
+
+            prices = []
+            itogo_need = None
+            itogo_whole = None
+            data_need = []
+            data_whole = []
+
+            for row in rows[3:]:
+                row_text = " ".join(row).lower()
+                if "итого" in row_text:
+                    if need_pkg_col is not None and len(row) > need_pkg_col:
+                        parsed = parse_spec_number(row[need_pkg_col])
+                        if parsed is not None:
+                            itogo_need = parsed
+                    if whole_pkg_col is not None and len(row) > whole_pkg_col:
+                        parsed = parse_spec_number(row[whole_pkg_col])
+                        if parsed is not None:
+                            itogo_whole = parsed
+                    continue
+
+                # Skip pure column-numbering rows ("1", "2", "3", ...)
+                non_empty_head = [cell for cell in row[:10] if cell]
+                if non_empty_head and all(cell.rstrip(".").isdigit() for cell in non_empty_head):
+                    continue
+
+                if unit_price_col is not None and len(row) > unit_price_col:
+                    parsed = parse_spec_number(row[unit_price_col])
+                    if parsed is not None:
+                        prices.append(parsed)
+                if need_pkg_col is not None and len(row) > need_pkg_col:
+                    parsed = parse_spec_number(row[need_pkg_col])
+                    if parsed is not None:
+                        data_need.append(parsed)
+                if whole_pkg_col is not None and len(row) > whole_pkg_col:
+                    parsed = parse_spec_number(row[whole_pkg_col])
+                    if parsed is not None:
+                        data_whole.append(parsed)
+
+            result: Dict[str, Any] = {}
+            unique_prices = sorted(set(prices))
+            if len(unique_prices) == 1:
+                result["Цена за ед. по ГК"] = unique_prices[0]
+            elif len(unique_prices) > 1:
+                result["_spec_unit_price_warning"] = (
+                    f"в спецификации указаны разные цены за единицу ({', '.join(str(p) for p in unique_prices)}); "
+                    "формула в «Цена за ед. по ГК» оставлена без изменений"
+                )
+
+            need_value = itogo_need if itogo_need is not None else (round(sum(data_need), 4) if data_need else None)
+            if need_value is not None:
+                result["Количество упаковок по потребности"] = (
+                    int(need_value) if isinstance(need_value, float) and need_value.is_integer() else need_value
+                )
+
+            whole_value = itogo_whole if itogo_whole is not None else (round(sum(data_whole), 4) if data_whole else None)
+            if whole_value is not None:
+                result["Количество целых упаковок"] = (
+                    int(whole_value) if isinstance(whole_value, float) and whole_value.is_integer() else whole_value
+                )
+
+            if result:
+                return result
 
         return {}
+
+    def parse_contract_terms(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        price = self.extract_contract_price()
+        if price:
+            result["Цена контракта"] = price
+        result.update(self.parse_specification_totals())
+        return result
 
     def find_country_origin_fallback(self, table_data: List[List[str]]) -> str:
         """

@@ -31,6 +31,9 @@ from settings import (
 NUMERIC_PUBLIC_FIELDS = {
     "Цена контракта",
     "Цена контракта ЕИС",
+    "Цена за ед. по ГК",
+    "Количество упаковок по потребности",
+    "Количество целых упаковок",
     "Цена по протоколу",
     "Доля ЛП отечественного производства, %",
     "Доля ЛП иностранного производства, %",
@@ -41,6 +44,13 @@ NUMERIC_PUBLIC_FIELDS = {
     "Количество товара по IV этапу",
     "Количество товара по V этапу",
     "Количество единиц измерения Товара во вторичной (потребительской) упаковке",
+}
+
+FORMULA_OVERWRITE_PUBLIC_FIELDS = {
+    "Цена контракта ЕИС",
+    "Цена за ед. по ГК",
+    "Количество упаковок по потребности",
+    "Количество целых упаковок",
 }
 
 
@@ -856,15 +866,21 @@ def write_data_to_row(
             )
 
             has_formula = isinstance(cell.value, str) and cell.value.startswith('=')
-            overwrite_eis_formula = (
-                field_key == "Цена контракта ЕИС"
+            overwrite_formula = (
+                field_key in FORMULA_OVERWRITE_PUBLIC_FIELDS
                 and new_value not in (None, "")
             )
-            if has_formula and not overwrite_eis_formula:
+            if has_formula and not overwrite_formula:
                 continue
 
+            must_replace_formula = has_formula and overwrite_formula
+
             if field_key in optional_field_keys:
-                if values_are_equal(old_value, new_value, field_key) and not needs_numeric_type_fix:
+                if (
+                    values_are_equal(old_value, new_value, field_key)
+                    and not needs_numeric_type_fix
+                    and not must_replace_formula
+                ):
                     if is_optional_date_field(field_key):
                         if cell.number_format != DATE_CELL_FORMAT:
                             changes.append(CellChange(
@@ -881,7 +897,11 @@ def write_data_to_row(
                     continue
 
                 changes.append(CellChange(sheet_name, cell.coordinate, field_key, old_value, new_value, kind='WARN'))
-            elif values_are_equal(old_value, new_value, field_key) and not needs_numeric_type_fix:
+            elif (
+                values_are_equal(old_value, new_value, field_key)
+                and not needs_numeric_type_fix
+                and not must_replace_formula
+            ):
                 continue
             else:
                 changes.append(CellChange(sheet_name, cell.coordinate, field_key, old_value, new_value))

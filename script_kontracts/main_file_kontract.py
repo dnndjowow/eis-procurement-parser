@@ -574,8 +574,12 @@ def process_notice(
             f'заполнить вручную): {missing_text}'
         )
 
-    suspicious_warnings = missing_warnings + fas_result.warnings + check_suspicious_data(data)
-    for warning in fas_result.warnings + check_suspicious_data(data):
+    spec_warnings = []
+    if data.get("_spec_unit_price_warning"):
+        spec_warnings.append(data["_spec_unit_price_warning"])
+
+    suspicious_warnings = missing_warnings + fas_result.warnings + spec_warnings + check_suspicious_data(data)
+    for warning in fas_result.warnings + spec_warnings + check_suspicious_data(data):
         print(f'WARN {notice_number}: {warning}')
 
     publication_targets, target_warnings = select_publication_targets(data, targets)
