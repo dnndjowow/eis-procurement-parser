@@ -664,6 +664,9 @@ def process_notice(
         if is_delivery_control_change(change) and change.kind != 'FORMAT'
     ]
     price_report_lines = build_price_report_lines(data)
+    for warning in suspicious_warnings:
+        if 'не сходится цена контракта' in warning:
+            price_report_lines.append(f'    - WARN: {warning}')
     quantity_warning_lines = [
         f'    - WARN: {warning}'
         for warning in publication_warnings

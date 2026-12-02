@@ -99,6 +99,7 @@ def check_suspicious_data(data):
     warnings.extend(check_stage_years(data))
     warnings.extend(check_positive_quantities(data))
     warnings.extend(check_positive_contract_price(data))
+    warnings.extend(check_contract_price_matches_unit_price_total(data))
     warnings.extend(check_contract_price_eis_difference(data))
     warnings.extend(check_country_origin(data))
     return warnings
@@ -215,6 +216,27 @@ def check_positive_contract_price(data):
 
     if price is not None and price <= 0:
         warnings.append(f'цена контракта <= 0: {format_number(price)}')
+
+    return warnings
+
+
+def check_contract_price_matches_unit_price_total(data):
+    warnings = []
+    contract_price = get_number_value(data, "Цена контракта")
+    total_quantity = get_number_value(data, "Общее количество товара")
+    unit_price = get_number_value(data, "Цена за ед. по ГК")
+
+    if contract_price is None or total_quantity is None or unit_price is None:
+        return warnings
+
+    expected_price = round(total_quantity * unit_price, 2)
+    if abs(round(contract_price, 2) - expected_price) > 0.01:
+        warnings.append(
+            f'не сходится цена контракта ({format_number(round(contract_price, 2))}) '
+            f'с произведением общего количества ({format_number(total_quantity)}) '
+            f'на цену за ед. по ГК из Word ({format_number(unit_price)}) = '
+            f'{format_number(expected_price)}'
+        )
 
     return warnings
 

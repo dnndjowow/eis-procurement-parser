@@ -409,6 +409,28 @@ class CodeReviewRegressionTests(unittest.TestCase):
             self.assertEqual(year_data["Количество упаковок по потребности"], 25825.05)
             self.assertEqual(year_data["Количество целых упаковок"], 25826)
 
+    def test_internal_check_warns_when_contract_price_differs_from_qty_times_unit_price(self):
+        import data_checks
+
+        # Exact match (including high-precision unit price) -> no warning
+        ok_data = {
+            "Цена контракта": 1586355248.34,
+            "Общее количество товара": 220050,
+            "Цена за ед. по ГК": 7209.06724989775,
+        }
+        self.assertEqual(data_checks.check_contract_price_matches_unit_price_total(ok_data), [])
+
+        # Mismatch -> explicit WARN
+        bad_data = {
+            "Цена контракта": 100000.00,
+            "Общее количество товара": 1000,
+            "Цена за ед. по ГК": 95.50,
+        }
+        warnings = data_checks.check_contract_price_matches_unit_price_total(bad_data)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("не сходится цена контракта", warnings[0])
+        self.assertIn("95500", warnings[0])
+
 
 if __name__ == "__main__":
     unittest.main()
