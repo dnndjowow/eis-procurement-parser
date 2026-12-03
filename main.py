@@ -127,6 +127,13 @@ def get_cli_exit_code(result):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     args = parse_args(argv)
     if args.mode:
         mode = resolve_mode(args.mode)
