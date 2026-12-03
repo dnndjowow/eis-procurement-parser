@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from openpyxl import load_workbook
+from openpyxl.comments import Comment
 from openpyxl.formula.translate import Translator
 from openpyxl.styles import PatternFill
 from openpyxl.utils import column_index_from_string, get_column_letter
@@ -12,6 +13,7 @@ from openpyxl.worksheet.filters import AutoFilter
 from excel_tools import (
     ensure_excel_is_closed,
     extract_notice_number,
+    formula_inputs_changed,
     save_workbook_atomically,
 )
 from excel_layout import (
@@ -122,12 +124,17 @@ EXTERNAL_SHEET_REF_PATTERN = re.compile(
 )
 
 
-def _formula_references_missing_sheet(formula, available_sheets):
+def _extract_referenced_sheet_names(formula):
+    names = []
     for quoted_name, plain_name in EXTERNAL_SHEET_REF_PATTERN.findall(formula):
         sheet_name = (quoted_name or plain_name).strip()
-        if sheet_name and sheet_name not in available_sheets:
-            return True
-    return False
+        if sheet_name and sheet_name not in names:
+            names.append(sheet_name)
+    return names
+
+
+def _formula_references_missing_sheet(formula, available_sheets):
+    return any(name not in available_sheets for name in _extract_referenced_sheet_names(formula))
 
 
 def copy_selected_rows_sheet(
@@ -139,6 +146,7 @@ def copy_selected_rows_sheet(
     last_column=None,
     highlight_rows=False,
     source_values_sheet=None,
+    warnings=None,
 ):
     if target_sheet_name in target_workbook.sheetnames:
         if target_index is None:
@@ -165,7 +173,28 @@ def copy_selected_rows_sheet(
     last_table_col = find_last_header_column(source_sheet, HEADER_ROW)
     bold_total_columns = find_children_adult_total_columns(source_sheet, HEADER_ROW)
 
+    # Copy any external dependency sheets (e.g. 'Справочник') referenced by formulas in selected rows
+    # when those sheets exist in the source workbook so formulas recalculate accurately in the output file.
+    source_workbook = getattr(source_sheet, "parent", None)
     available_sheets = set(target_workbook.sheetnames) | {target_sheet_name}
+    if source_workbook is not None:
+        needed_external_sheets = []
+        for source_row in selected_rows:
+            if source_row <= HEADER_ROW:
+                continue
+            for col_index in range(1, max_col + 1):
+                raw_val = source_sheet.cell(source_row, col_index).value
+                if isinstance(raw_val, str) and raw_val.startswith("="):
+                    for ref_sheet in _extract_referenced_sheet_names(raw_val):
+                        if (
+                            ref_sheet not in available_sheets
+                            and ref_sheet in source_workbook.sheetnames
+                            and ref_sheet not in needed_external_sheets
+                        ):
+                            needed_external_sheets.append(ref_sheet)
+        for ext_name in needed_external_sheets:
+            copy_sheet_between_workbooks(source_workbook[ext_name], target_workbook, ext_name)
+            available_sheets.add(ext_name)
 
     for target_row, source_row in enumerate(selected_rows, start=1):
         if source_row in source_sheet.row_dimensions:
@@ -179,12 +208,32 @@ def copy_selected_rows_sheet(
         for col_index in range(1, max_col + 1):
             source_cell = source_sheet.cell(source_row, col_index)
             value = source_cell.value
+            unresolved_external_note = None
             if source_row > HEADER_ROW and isinstance(value, str) and value.startswith("="):
                 if _formula_references_missing_sheet(value, available_sheets):
-                    if source_values_sheet is not None:
-                        value = source_values_sheet.cell(source_row, col_index).value
+                    cached_val = (
+                        source_values_sheet.cell(source_row, col_index).value
+                        if source_values_sheet is not None
+                        else None
+                    )
+                    is_stale = (
+                        source_values_sheet is not None
+                        and formula_inputs_changed(source_cell, source_values_sheet)
+                    )
+                    if cached_val is not None and not is_stale:
+                        value = cached_val
                     else:
+                        reason = "кэш устарел после изменения строки" if is_stale else "нет кэша формулы"
+                        unresolved_external_note = (
+                            f"Внимание: исходная формула ({value}) ссылалась на отсутствующий лист "
+                            f"({reason}); проверьте значение вручную"
+                        )
                         value = None
+                        if warnings is not None:
+                            warnings.append(
+                                f"{target_sheet_name}!{get_column_letter(col_index)}{target_row}: "
+                                f"{unresolved_external_note}"
+                            )
                 else:
                     value = translate_row_formula(
                         value,
@@ -195,6 +244,8 @@ def copy_selected_rows_sheet(
 
             target_cell = target_sheet.cell(row=target_row, column=col_index, value=value)
             copy_cell_attributes(source_cell, target_cell)
+            if unresolved_external_note is not None:
+                target_cell.comment = Comment(unresolved_external_note, "EIS Parser")
             if highlight_rows and target_row > HEADER_ROW and col_index <= last_table_col:
                 target_cell.fill = copy.copy(CHANGED_ROW_FILL)
             if target_row > HEADER_ROW and col_index in bold_total_columns and target_cell.font:

@@ -370,13 +370,17 @@ def format_formula_number(value):
 def build_price_calculation_values(sheet, data, row):
     stage_end = "AT"
     stage_v = data.get("Количество товара по V этапу")
+    stage_v_column = find_stage_header_column(sheet, "V", ("эт",))
+    overflow_qty = get_number_value(data, "_stage_overflow_quantity") or 0
     if stage_v not in (None, ""):
-        stage_v_column = find_stage_header_column(sheet, "V", ("эт",))
         if stage_v_column:
             stage_end = stage_v_column
+        else:
+            stage_v_num = get_number_value(data, "Количество товара по V этапу")
+            if stage_v_num:
+                overflow_qty += stage_v_num
 
-    overflow_qty = get_number_value(data, "_stage_overflow_quantity")
-    if overflow_qty is not None and overflow_qty > 0:
+    if overflow_qty > 0:
         ap_formula = f"=SUM(AQ{row}:{stage_end}{row})+{format_formula_number(overflow_qty)}"
     else:
         ap_formula = f"=SUM(AQ{row}:{stage_end}{row})"

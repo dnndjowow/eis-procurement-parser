@@ -286,6 +286,67 @@ def _default_worker_cmd(mode, input_dir, output_dir):
     ]
 
 
+ACTIVE_JOB_MARKER = ".active.json"
+
+
+def _is_process_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _has_live_active_marker(run_dir: Path) -> bool:
+    marker = run_dir / ACTIVE_JOB_MARKER
+    if not marker.is_file():
+        return False
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        return _is_process_alive(payload.get("pid"))
+    except Exception:
+        return True
+
+
+def _write_active_marker(run_dir: Path, job_id: str) -> None:
+    try:
+        (run_dir / ACTIVE_JOB_MARKER).write_text(
+            json.dumps({"pid": os.getpid(), "job_id": job_id}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _remove_active_marker(run_dir: Path) -> None:
+    try:
+        (run_dir / ACTIVE_JOB_MARKER).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 class JobManager:
     def __init__(
         self,
@@ -350,6 +411,8 @@ class JobManager:
                 continue
             if item.name in active_dirs:
                 continue
+            if _has_live_active_marker(item):
+                continue
             try:
                 ref_ts = finished_ts_by_dir.get(item.name)
                 if ref_ts is None:
@@ -373,6 +436,7 @@ class JobManager:
         output_dir = job_root / "output"
         input_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
+        _write_active_marker(job_root, job_id)
 
         saved_names = []
         zip_stats = {"files": 0, "bytes": 0}
@@ -658,6 +722,7 @@ class JobManager:
             if rollback_needed:
                 self._rollback_job_artifacts(job)
                 return
+            _remove_active_marker(job.input_dir.parent)
         except Exception as exc:
             rollback_needed = False
             with self._lock:
@@ -679,6 +744,7 @@ class JobManager:
             if rollback_needed:
                 self._rollback_job_artifacts(job)
                 return
+            _remove_active_marker(job.input_dir.parent)
         finally:
             with self._lock:
                 if self._active_job_id == job_id:

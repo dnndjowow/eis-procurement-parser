@@ -155,6 +155,12 @@ def fetch_purchase_data(notice_number):
     data["R"] = final_url
     data.update(parsed_info)
     if data.get("P"):
+        conflict_warning = detect_normative_act_kbk_conflict(
+            data["P"],
+            kbk_values=(data.get("AH"), data.get("AI")),
+        )
+        if conflict_warning:
+            data["_npa_kbk_warning"] = conflict_warning
         data["P"] = enrich_normative_act(
             data["P"],
             kbk_values=(data.get("AH"), data.get("AI")),
@@ -165,6 +171,30 @@ def fetch_purchase_data(notice_number):
 
 def is_quotation_request_url(url):
     return "/notice/zk" in str(url or "").lower()
+
+
+def detect_normative_act_kbk_conflict(act, kbk_values=()):
+    """Return a diagnostic warning string if explicit 1512 subcategory conflicts with KBK code."""
+    text = normalize_text(act)
+    if not text or not re.match(r"^1512\b", text):
+        return None
+
+    has_tub = bool(re.search(r"\bтуб\b", text, flags=re.IGNORECASE))
+    has_vich = bool(re.search(r"\bвич\b", text, flags=re.IGNORECASE))
+    kbk_list = [str(v).strip() for v in kbk_values if v not in (None, "")]
+    kbk_text = " ".join(kbk_list)
+
+    if has_tub and not has_vich and "2005" in kbk_text and "2007" not in kbk_text:
+        return (
+            f"конфликт НПА «{text}» и КБК ({', '.join(kbk_list)}, код 2005 указывает на ВИЧ); "
+            "сохранена исходная программа — проверь вручную"
+        )
+    if has_vich and not has_tub and "2007" in kbk_text and "2005" not in kbk_text:
+        return (
+            f"конфликт НПА «{text}» и КБК ({', '.join(kbk_list)}, код 2007 указывает на ТУБ); "
+            "сохранена исходная программа — проверь вручную"
+        )
+    return None
 
 
 def enrich_normative_act(act, kbk_values=(), is_quotation=False):
@@ -389,19 +419,31 @@ def parse_security_percent(value):
     return parse_number(match.group(1))
 
 
-def _is_financing_total_row(cells):
-    first_text = normalize_text(cells[0]).lower() if cells else ""
-    return (
-        first_text.startswith("итого")
-        or first_text.startswith("всего")
-        or "итого по" in first_text
-        or first_text == "итог"
-    )
+def _is_financing_grand_total_row(cells):
+    first_text = normalize_text(cells[0]).lower().rstrip(": ") if cells else ""
+    return first_text in {
+        "итого",
+        "итог",
+        "всего",
+        "итого по закупке",
+        "всего по закупке",
+        "итого финансирование",
+        "всего финансирование",
+        "общий итог",
+    }
 
 
 def _is_financing_subtotal_row(cells):
     first_text = normalize_text(cells[0]).lower() if cells else ""
-    return "промежуточн" in first_text or "в том числе" in first_text or "в т.ч." in first_text
+    if _is_financing_grand_total_row(cells):
+        return False
+    return (
+        "промежуточн" in first_text
+        or "в том числе" in first_text
+        or "в т.ч." in first_text
+        or first_text.startswith("итого по ")
+        or first_text.startswith("всего по ")
+    )
 
 
 def parse_financing(soup):
@@ -433,20 +475,22 @@ def parse_financing(soup):
     if not data_rows:
         return result
 
-    # Prefer an explicit final total row ("Итого"/"Всего") if present; otherwise sum all source rows.
-    total_rows = [r for r in data_rows if _is_financing_total_row(r)]
+    # 1. Prefer an unambiguous grand-total row ("Итого"/"Всего") if present.
+    # 2. Otherwise sum regular source rows (skipping per-source subtotals).
+    # 3. If the table ONLY consists of per-source "Итого по источнику ..." rows, sum them all.
+    grand_total_rows = [r for r in data_rows if _is_financing_grand_total_row(r)]
     yearly_totals = {year: 0 for _, year in year_columns}
 
-    if total_rows:
-        chosen_row = total_rows[-1]
+    if grand_total_rows:
+        chosen_row = grand_total_rows[-1]
         for col_idx, year in year_columns:
             if col_idx < len(chosen_row):
                 amount = parse_number(chosen_row[col_idx]) or 0
                 yearly_totals[year] = amount
     else:
-        for row_cells in data_rows:
-            if _is_financing_subtotal_row(row_cells):
-                continue
+        source_rows = [r for r in data_rows if not _is_financing_subtotal_row(r)]
+        rows_to_sum = source_rows if source_rows else data_rows
+        for row_cells in rows_to_sum:
             for col_idx, year in year_columns:
                 if col_idx < len(row_cells):
                     amount = parse_number(row_cells[col_idx]) or 0

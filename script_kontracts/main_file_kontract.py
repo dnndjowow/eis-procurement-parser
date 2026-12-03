@@ -18,9 +18,11 @@ from eis_client import fetch_eis_data, format_eis_error
 from excel_tools import (
     CellChange,
     ensure_excel_is_closed,
+    find_stage_header_column,
     get_date_value,
     get_number_value,
     iter_notice_rows,
+    resolve_column,
     save_workbook_atomically,
     values_are_equal,
     write_data_to_row,
@@ -89,6 +91,15 @@ class RunMainResult:
     report_lines: list[str] = field(default_factory=list)
     changed_publication_notices: list[str] = field(default_factory=list)
     output_excel_path: object = None
+    errors_count: int = 0
+
+    @property
+    def status(self):
+        if self.output_excel_path is None:
+            return "error"
+        if self.errors_count > 0:
+            return "partial"
+        return "ok"
 
 
 @dataclass
@@ -430,17 +441,35 @@ def select_publication_targets(data, targets):
             warnings.append(f"нет строки на листе {delivery_year} год")
             continue
 
-        year_data = build_year_publication_data(
-            data,
-            delivery_year,
-            include_undated=include_undated,
-        )
-        selected.extend((target, year_data) for target in year_targets)
+        for target in year_targets:
+            year_data = build_year_publication_data(
+                data,
+                delivery_year,
+                include_undated=include_undated,
+                sheet=target.sheet,
+            )
+            selected.append((target, year_data))
 
     return selected, warnings
 
 
-def build_year_publication_data(data, target_year, include_undated=True):
+def get_sheet_stage_capacity(sheet):
+    """Return how many stage columns (from STAGE_NAMES) the specific publication sheet actually has."""
+    if sheet is None:
+        return len(STAGE_NAMES)
+
+    found = [
+        stage
+        for stage in STAGE_NAMES
+        if find_stage_header_column(sheet, stage, ("эт",)) is not None
+    ]
+    if found:
+        return len(found)
+
+    return len(STAGE_NAMES)
+
+
+def build_year_publication_data(data, target_year, include_undated=True, sheet=None):
     year_data = dict(data)
     stages = collect_delivery_stages(data)
     if not stages:
@@ -467,7 +496,10 @@ def build_year_publication_data(data, target_year, include_undated=True):
         if stage["quantity"] is not None
     )
 
-    for output_stage, source_stage in zip(STAGE_NAMES, selected_stages):
+    max_stages = get_sheet_stage_capacity(sheet)
+    available_stage_names = STAGE_NAMES[:max_stages]
+
+    for output_stage, source_stage in zip(available_stage_names, selected_stages):
         output_suffix = STAGE_SUFFIXES[output_stage]
         year_data[f"Количество товара по {output_suffix}"] = normalize_number_for_excel(
             source_stage["quantity"]
@@ -475,8 +507,8 @@ def build_year_publication_data(data, target_year, include_undated=True):
         year_data[f"Срок поставки по {output_suffix}"] = source_stage["delivery_date"]
         year_data[f"Срок предоставления документов по {output_suffix}"] = source_stage["document_date"]
 
-    if len(selected_stages) > len(STAGE_NAMES):
-        overflow_stages = selected_stages[len(STAGE_NAMES):]
+    if len(selected_stages) > max_stages:
+        overflow_stages = selected_stages[max_stages:]
         overflow_quantity = sum(
             stage["quantity"]
             for stage in overflow_stages
@@ -489,7 +521,7 @@ def build_year_publication_data(data, target_year, include_undated=True):
             for stage in overflow_stages
         )
         year_data["_stage_overflow_warning"] = (
-            f"для {target_year} год найдено {len(selected_stages)} этапов (в шаблоне помещается {len(STAGE_NAMES)}); "
+            f"для {target_year} год найдено {len(selected_stages)} этапов (в шаблоне помещается {max_stages}); "
             f"избыточные этапы ({overflow_details}) учтены в итоговой формуле AP — проверь разбивку вручную"
         )
 
@@ -523,6 +555,58 @@ def apply_year_price_scope(year_data, source_data, original_total_quantity, targ
         )
 
 
+def _extract_expected_contract_identifiers(contract_file, targets):
+    """Extract expected contract number and registry number from local Word contract and/or publication cells."""
+    expected_contract_number = None
+    expected_registry_number = None
+
+    if contract_file is not None:
+        text = read_docx_text(str(contract_file))[:1500]
+        match = re.search(
+            r"(?:государственн\w+\s+)?контракт\s*(?:№|N)\s*([0-9A-Za-zА-Яа-яЁё/_-]+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            candidate = match.group(1).strip(" .,;:")
+            if candidate and candidate.casefold() not in {"б/н", "без"}:
+                expected_contract_number = candidate
+
+    for target in targets or []:
+        sheet = target.sheet
+        values_sheet = target.values_sheet
+        row = target.row
+        if expected_contract_number is None:
+            for header in ("№ Контракта", "Номер контракта"):
+                try:
+                    col = resolve_column(sheet, header)
+                except ValueError:
+                    continue
+                val = sheet[f"{col}{row}"].value
+                if val in (None, "") and values_sheet is not None:
+                    val = values_sheet[f"{col}{row}"].value
+                text_val = str(val or "").strip()
+                if text_val and text_val.casefold() != "не найдено":
+                    expected_contract_number = text_val
+                    break
+
+        if expected_registry_number is None:
+            for header in ("Реестровый номер", "Номер реестровой записи контракта", "Реестровый номер контракта"):
+                try:
+                    col = resolve_column(sheet, header)
+                except ValueError:
+                    continue
+                val = sheet[f"{col}{row}"].value
+                if val in (None, "") and values_sheet is not None:
+                    val = values_sheet[f"{col}{row}"].value
+                digits = re.sub(r"\D", "", str(val or ""))
+                if digits:
+                    expected_registry_number = digits
+                    break
+
+    return expected_contract_number, expected_registry_number
+
+
 def process_notice(
     notice_number,
     targets,
@@ -551,12 +635,6 @@ def process_notice(
     protocol_missing = protocol_file is None
 
     try:
-        eis_data = fetch_eis_data(notice_number)
-    except Exception as e:
-        print(f'ERR {notice_number}: ошибка ЕИС, {format_eis_error(e)}')
-        return ProcessResult("eis_error")
-
-    try:
         protocol_data, contract_data = parse_document_pair(
             str(protocol_file) if protocol_file is not None else None,
             str(contract_file),
@@ -564,6 +642,22 @@ def process_notice(
     except Exception as e:
         print(f'ERR {notice_number}: ошибка документов ({e})')
         return ProcessResult("document_error")
+
+    expected_contract_number, expected_registry_number = _extract_expected_contract_identifiers(
+        contract_file,
+        targets,
+    )
+
+    try:
+        fetch_kwargs = {}
+        if expected_contract_number:
+            fetch_kwargs["expected_contract_number"] = expected_contract_number
+        if expected_registry_number:
+            fetch_kwargs["expected_registry_number"] = expected_registry_number
+        eis_data = fetch_eis_data(notice_number, **fetch_kwargs)
+    except Exception as e:
+        print(f'ERR {notice_number}: ошибка ЕИС, {format_eis_error(e)}')
+        return ProcessResult("eis_error")
 
     data = merge_data(eis_data, protocol_data, contract_data)
     fas_result = apply_fas_data(data, notice_number, fas_dir=files_dir)
@@ -953,6 +1047,7 @@ def run_main(
     total_ready = processed + unchanged
     if total_ready and write_enabled:
         sheet_insert_index = 0
+        sync_warnings = []
         for source_sheet in get_publication_sheets(source_wb):
             rows_for_sheet = included_rows_by_sheet.get(source_sheet.title)
             if not rows_for_sheet:
@@ -969,8 +1064,11 @@ def run_main(
                     if source_sheet.title in source_values_wb.sheetnames
                     else None
                 ),
+                warnings=sync_warnings,
             )
             sheet_insert_index += 1
+        for sync_warn in sync_warnings:
+            print(f'WARN: {sync_warn}')
 
         write_mz543_report(output_wb, mz543_entries)
 
@@ -1005,6 +1103,7 @@ def run_main(
         report_lines=report_lines,
         changed_publication_notices=changed_publication_notices,
         output_excel_path=saved_excel_path,
+        errors_count=eis_errors + document_errors + validation_errors,
     )
 
 

@@ -302,9 +302,9 @@ class Review3RegressionTests(unittest.TestCase):
             mock.patch.object(contract_eis, "find_contract_urls_by_notice_number", return_value=["url_a", "url_b"]),
             mock.patch.object(contract_eis, "parse_eis_page", side_effect=[dict(card_a), dict(card_b)]),
         ):
-            ambiguous = contract_eis.parse_eis_by_notice_number("0873400003926000111")
-        self.assertIn("_eis_warning", ambiguous)
-        self.assertIn("несколько карточек", ambiguous["_eis_warning"])
+            with self.assertRaises(ValueError) as ctx:
+                contract_eis.parse_eis_by_notice_number("0873400003926000111")
+        self.assertIn("несколько карточек", str(ctx.exception))
 
     # ---- 12. Six stages in 2027 keep total quantity 6 in AP formula and emit warning ----
     def test_12_six_stages_preserve_total_quantity_in_ap_formula(self):
@@ -600,6 +600,340 @@ class Review3RegressionTests(unittest.TestCase):
         self.assertIn("concurrency:", workflow)
         self.assertIn("git tag -f $tag $env:GITHUB_SHA", workflow)
         self.assertIn("unittest discover", workflow)
+
+    # ---- Follow-up re-review (12 remaining edge cases from проверка.md) ----
+
+    def test_followup_02_generic_quantity_header_plus_breakdown_does_not_double_count(self):
+        doc = Document()
+        tbl = doc.add_table(rows=2, cols=5)
+        headers = ["Этап", "Срок поставки", "Количество", "Количество (дети)", "Количество (взрослые)"]
+        for idx, h in enumerate(headers):
+            tbl.rows[0].cells[idx].text = h
+        for idx, v in enumerate(("I этап", "01.06.2027", "100", "40", "60")):
+            tbl.rows[1].cells[idx].text = v
+
+        res = parse_delivery_stage_table(doc)
+        self.assertEqual(res["Количество товара по I этапу"], 100)
+        self.assertEqual(res["Общее количество товара"], 100)
+
+    def test_followup_07_text_only_rejected_single_bid_returns_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "p_text_rejected.docx"
+            doc = Document()
+            doc.add_paragraph("Только одна заявка не соответствует требованиям. Победитель не определён.")
+            doc.save(path)
+            parsed = parse_protocol(str(path))["ppiop"]
+        self.assertEqual(parsed["Кол-во допущенных заявок"], "0")
+        self.assertEqual(parsed["Цена по протоколу"], "-")
+
+    def test_followup_11_process_notice_passes_identifiers_and_blocks_unresolved_conflict(self):
+        notice = "0873400003926000777"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            contract_path = folder / f"{notice}_contract.docx"
+            doc = Document()
+            doc.add_paragraph(f"Государственный контракт № 17 по извещению {notice}")
+            doc.save(contract_path)
+
+            pub_wb = load_workbook(ROOT_DIR / "templates" / "zakupki_template.xlsx")
+            pub = pub_wb["2027 год"]
+            col_mnn = excel_tools.resolve_column(pub, "МНН закупаемого лекарственного препарата")
+            col_supplier = excel_tools.resolve_column(pub, "Поставщик")
+            col_contract_num = excel_tools.resolve_column(pub, "№ Контракта")
+            col_registry = excel_tools.resolve_column(pub, "Номер реестровой записи контракта")
+            pub["D2"] = notice
+            pub[f"{col_mnn}2"] = "Инсулин"
+            pub[f"{col_supplier}2"] = ""
+            pub[f"{col_contract_num}2"] = "17"
+            pub[f"{col_registry}2"] = "22222"
+
+            tpl_wb = load_workbook(ROOT_DIR / "templates" / "kontracts_template.xlsx")
+            journal = tpl_wb["Журнал регистр"]
+            exec_ws = tpl_wb["исп_по_мес"]
+
+            target = main_file_kontract.NoticeTarget(sheet=pub, values_sheet=pub, row=2)
+            card_a = {
+                "eis": {
+                    "Номер контракта": "18",
+                    "Номер реестровой записи контракта": "11111",
+                    "Поставщик": "Поставщик А",
+                    "Дата заключения контракта": "10.01.2027",
+                    "Цена контракта": "100",
+                    "URL страницы": "https://zakupki.gov.ru/card?reestrNumber=11111",
+                }
+            }
+            card_b = {
+                "eis": {
+                    "Номер контракта": "17",
+                    "Номер реестровой записи контракта": "22222",
+                    "Поставщик": "Поставщик Б",
+                    "Дата заключения контракта": "12.01.2027",
+                    "Цена контракта": "100",
+                    "URL страницы": "https://zakupki.gov.ru/card?reestrNumber=22222",
+                }
+            }
+            fake_contract = {
+                "technical_characteristics": {"Торговое наименование": "Тест"},
+                "delivery_terms": {
+                    "Общее количество товара": 10,
+                    "Количество товара по I этапу": 10,
+                    "Срок поставки по I этапу": date(2027, 5, 1),
+                },
+                "funding_terms": {},
+                "contract_terms": {"Цена контракта": 100},
+            }
+
+            with (
+                mock.patch.object(
+                    contract_eis,
+                    "find_contract_urls_by_notice_number",
+                    return_value=[card_a["eis"]["URL страницы"], card_b["eis"]["URL страницы"]],
+                ),
+                mock.patch.object(
+                    contract_eis,
+                    "parse_eis_page",
+                    side_effect=lambda url, **kw: dict(card_b) if "22222" in url else dict(card_a),
+                ),
+                mock.patch.object(
+                    main_file_kontract,
+                    "parse_document_pair",
+                    return_value=({"ppiop": {}}, fake_contract),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                res = main_file_kontract.process_notice(
+                    notice, [target], journal, files_dir=folder, execution_sheet=exec_ws, write_enabled=True
+                )
+
+            self.assertEqual(res.status, "processed")
+            self.assertEqual(pub[f"{col_supplier}2"].value, "Поставщик Б")
+
+            # Unresolved conflict (no matching identifiers) stops automatic merging
+            pub[f"{col_supplier}2"] = ""
+            pub[f"{col_contract_num}2"] = ""
+            pub[f"{col_registry}2"] = ""
+            doc_no_num = Document()
+            doc_no_num.add_paragraph(f"Государственный контракт по извещению {notice}")
+            doc_no_num.save(contract_path)
+            document_search.read_docx_text.cache_clear()
+            with (
+                mock.patch.object(
+                    contract_eis,
+                    "find_contract_urls_by_notice_number",
+                    return_value=[card_a["eis"]["URL страницы"], card_b["eis"]["URL страницы"]],
+                ),
+                mock.patch.object(
+                    contract_eis,
+                    "parse_eis_page",
+                    side_effect=lambda url, **kw: dict(card_b) if "22222" in url else dict(card_a),
+                ),
+                mock.patch.object(
+                    main_file_kontract,
+                    "parse_document_pair",
+                    return_value=({"ppiop": {}}, fake_contract),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                res_conflict = main_file_kontract.process_notice(
+                    notice, [target], journal, files_dir=folder, execution_sheet=exec_ws, write_enabled=True
+                )
+            self.assertEqual(res_conflict.status, "eis_error")
+            self.assertEqual(pub[f"{col_supplier}2"].value, "")
+
+    def test_followup_12_2026_template_5_and_6_stages_keep_full_total(self):
+        tpl_wb = load_workbook(ROOT_DIR / "templates" / "zakupki_template.xlsx")
+        ws26 = tpl_wb["2026 год"]
+
+        for count in (5, 6):
+            stage_keys = ("I этапу", "II этапу", "III этапу", "IV этапу", "V этапу", "VI этапу")[:count]
+            data = {"Общее количество товара": count, "Цена контракта": count * 100}
+            for idx, suffix in enumerate(stage_keys, start=1):
+                data[f"Количество товара по {suffix}"] = 1
+                data[f"Срок поставки по {suffix}"] = date(2026, idx + 1, 1)
+
+            year_data = main_file_kontract.build_year_publication_data(data, 2026, sheet=ws26)
+            self.assertEqual(year_data["_stage_overflow_quantity"], count - 4)
+            for col in ("AQ", "AR", "AS", "AT"):
+                ws26[f"{col}2"] = 1
+            calc = excel_tools.build_price_calculation_values(ws26, year_data, row=2)
+            ws26["AP2"] = calc["AP"]
+            self.assertEqual(ws26["AP2"].value, f"=SUM(AQ2:AT2)+{count - 4}")
+            self.assertEqual(excel_tools.calculate_cell_formula(ws26["AP2"]), count)
+
+    def test_followup_16_external_sheet_copied_or_stale_cache_flagged(self):
+        # Case A: 'Справочник' exists in source workbook -> copied and live formula preserved
+        src_wb = Workbook()
+        ws = src_wb.active
+        ws.title = "2027 год"
+        ws["A1"], ws["B1"] = "Кол-во", "Сумма"
+        ws["A3"], ws["B3"] = 20, "=A3*'Справочник'!$A$1"
+        ref_ws = src_wb.create_sheet("Справочник")
+        ref_ws["A1"] = 12
+
+        out_wb = Workbook()
+        out_ws = public_sync.copy_selected_rows_sheet(ws, out_wb, "2027 год", [3])
+        self.assertIn("Справочник", out_wb.sheetnames)
+        self.assertEqual(out_ws["B2"].value, "=A2*'Справочник'!$A$1")
+        self.assertEqual(out_wb["Справочник"]["A1"].value, 12)
+
+        # Case B: external sheet missing + stale cache (A3 changed 10 -> 20, cache 120) -> NOT copied, flagged
+        src_wb2 = Workbook()
+        ws2 = src_wb2.active
+        ws2.title = "2027 год"
+        ws2["A1"], ws2["B1"] = "Кол-во", "Сумма"
+        ws2["A3"], ws2["B3"] = 20, "=A3*'Справочник'!$A$1"
+
+        val_wb2 = Workbook()
+        val_ws2 = val_wb2.active
+        val_ws2.title = "2027 год"
+        val_ws2["A1"], val_ws2["B1"] = "Кол-во", "Сумма"
+        val_ws2["A3"], val_ws2["B3"] = 10, 120
+
+        out_wb2 = Workbook()
+        warnings = []
+        out_ws2 = public_sync.copy_selected_rows_sheet(
+            ws2, out_wb2, "2027 год", [3], source_values_sheet=val_ws2, warnings=warnings
+        )
+        self.assertIsNone(out_ws2["B2"].value)
+        self.assertIsNotNone(out_ws2["B2"].comment)
+        self.assertTrue(any("устарел" in w for w in warnings), warnings)
+
+    def test_followup_17_financing_per_source_subtotals_summed_when_no_grand_total(self):
+        html = """
+        <table>
+          <tr><th>Источник</th><th>На 2026 год</th><th>На 2027 год</th><th>Всего</th></tr>
+          <tr><td>Итого по источнику А</td><td>60</td><td>40</td><td>100</td></tr>
+          <tr><td>Итого по источнику Б</td><td>100</td><td>100</td><td>200</td></tr>
+        </table>
+        """
+        res = zakupki_eis.parse_financing(BeautifulSoup(html, "html.parser"))
+        self.assertEqual(res["X"], 160)
+        self.assertEqual(res["Y"], 140)
+
+    def test_followup_18_two_spec_tables_with_different_prices_order_independent(self):
+        def make_two_tables(p1, p2):
+            doc = Document()
+            for p in (p1, p2):
+                t = doc.add_table(rows=4, cols=2)
+                t.rows[0].cells[0].text = "Наименование"
+                t.rows[0].cells[1].text = "Цена за единицу измерения Товара, в том числе"
+                t.rows[1].cells[1].text = "итого, руб."
+                t.rows[3].cells[0].text = "Товар"
+                t.rows[3].cells[1].text = str(p)
+            return doc
+
+        self.assertIsNone(zakupki_word.parse_contract_unit_price(make_two_tables(10, 20)))
+        self.assertIsNone(zakupki_word.parse_contract_unit_price(make_two_tables(20, 10)))
+        self.assertEqual(zakupki_word.parse_contract_unit_price(make_two_tables(10, 10)), 10)
+
+    def test_followup_22_npa_kbk_conflict_emits_visible_purchase_warning(self):
+        word_data = zakupki_word.WordPurchaseData(
+            path=Path("test.docx"),
+            stages=[zakupki_word.DeliveryStage(stage="I", delivery_date=date(2027, 6, 1), quantity=10)],
+            delivery_stage_years=[2027],
+            delivery_stage_count=1,
+        )
+        data = {
+            "_sheet_year": 2027,
+            "_selected_stages": word_data.stages,
+            "P": "1512 туб",
+            "AH": "05609020141892005244",
+        }
+        warnings = main_file_zakupki.check_purchase_warnings(data, word_data)
+        self.assertTrue(any("конфликт НПА" in w and "2005" in w for w in warnings), warnings)
+
+    def test_followup_23_weekly_report_warning_includes_sheet_and_row_of_uncached_formula(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            input_dir = tmp_path / "input"
+            output_dir = tmp_path / "output"
+            input_dir.mkdir()
+            output_dir.mkdir()
+
+            tpl = load_workbook(ROOT_DIR / "templates" / "weekly_report_template.xlsx")
+            src_wb = Workbook()
+            ws = src_wb.active
+            ws.title = "2026 год"
+            headers = [tpl["2026"].cell(1, c).value for c in range(1, tpl["2026"].max_column + 1)]
+            for idx, h in enumerate(headers, start=1):
+                ws.cell(1, idx, value=h)
+            ws.cell(2, 1, value="2026")
+            ws.cell(2, 2, value="IKZ-OK")
+            ws.cell(2, 3, value="0873400003926000001")
+            ws.cell(2, 6, value="545")
+            # Row 3: only IKZ cell is an uncached formula
+            ws.cell(3, 2, value="=UNCACHED_IKZ()")
+            src_wb.save(input_dir / "pub.xlsx")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                res = main_file_report.main(input_dir=input_dir, output_dir=output_dir, report_date=date(2026, 12, 3))
+
+            self.assertEqual(res.uncached_formula_count, 1)
+            self.assertTrue(
+                any("2026 год" in w and "3" in w and "пропущена" in w for w in res.warnings),
+                res.warnings,
+            )
+
+    def test_followup_25_second_manager_preserves_first_managers_25h_queued_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager1 = web_server.JobManager(runs_dir=tmp, start_worker=False)
+            job1 = manager1.create_job("zakupki", [("a.docx", b"abc")])
+            old_ts = time.time() - 25 * 3600
+            os.utime(job1.input_dir.parent, (old_ts, old_ts))
+
+            # Second independent JobManager sharing the same runs/ directory starts and runs cleanup
+            manager2 = web_server.JobManager(runs_dir=tmp, start_worker=False)
+            manager2.cleanup_old_runs()
+
+            self.assertTrue(job1.input_dir.exists())
+            self.assertTrue((job1.input_dir / "a.docx").exists())
+
+    def test_followup_29_cli_finds_contract_inside_nested_zip(self):
+        notice = "0873400003926000888"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            docx_path = tmp_path / f"{notice}_contract.docx"
+            doc = Document()
+            doc.add_paragraph(f"Государственный контракт № 99 по извещению {notice}")
+            doc.save(docx_path)
+
+            inner_buf = io.BytesIO()
+            with zipfile.ZipFile(inner_buf, "w") as inner_zip:
+                inner_zip.write(docx_path, arcname=f"{notice}_contract.docx")
+
+            zip_dir = tmp_path / "cli_input"
+            zip_dir.mkdir()
+            with zipfile.ZipFile(zip_dir / "bundle.zip", "w") as outer_zip:
+                outer_zip.writestr("contract.zip", inner_buf.getvalue())
+
+            pair = document_search.find_document_pair(notice, zip_dir, allow_missing_protocol=True)
+            self.assertIsNotNone(pair)
+            self.assertIsNone(pair[0])
+            self.assertEqual(pair[1].name, f"{notice}_contract.docx")
+
+    def test_followup_30_cli_distinguishes_full_partial_and_error_exit_codes(self):
+        import main as root_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            excel_path = Path(tmp) / "ok.xlsx"
+            excel_path.write_bytes(b"fake")
+
+            full_ok = main_file_zakupki.ZakupkiRunResult(output_excel_path=excel_path, processed_count=2, errors_count=0)
+            partial_ok = main_file_zakupki.ZakupkiRunResult(output_excel_path=excel_path, processed_count=1, errors_count=1)
+            total_err = main_file_zakupki.ZakupkiRunResult(output_excel_path=None, processed_count=0, errors_count=2)
+
+            self.assertEqual(root_main.get_cli_exit_code(full_ok), 0)
+            self.assertEqual(root_main.get_cli_exit_code(partial_ok), 3)
+            self.assertEqual(root_main.get_cli_exit_code(total_err), 1)
+            self.assertEqual(root_main.get_cli_exit_code(None), 1)
+
+            # Same for contracts RunMainResult
+            c_ok = main_file_kontract.RunMainResult(output_excel_path=excel_path, errors_count=0)
+            c_partial = main_file_kontract.RunMainResult(output_excel_path=excel_path, errors_count=1)
+            c_err = main_file_kontract.RunMainResult(output_excel_path=None, errors_count=1)
+            self.assertEqual(root_main.get_cli_exit_code(c_ok), 0)
+            self.assertEqual(root_main.get_cli_exit_code(c_partial), 3)
+            self.assertEqual(root_main.get_cli_exit_code(c_err), 1)
 
 
 if __name__ == "__main__":

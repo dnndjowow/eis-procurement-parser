@@ -427,6 +427,8 @@ def strip_quantity_footnote(value):
 def parse_contract_unit_price(doc, tables=None):
     if tables is None:
         tables = collect_document_tables(doc)
+
+    item_prices = []
     for rows in tables:
         if not rows:
             continue
@@ -439,7 +441,6 @@ def parse_contract_unit_price(doc, tables=None):
         if not price_columns:
             continue
 
-        item_prices = []
         for row in rows[3:]:
             row_label = " ".join(row).lower()
             if row_label.startswith("итого") or row_label.startswith("всего"):
@@ -455,17 +456,15 @@ def parse_contract_unit_price(doc, tables=None):
             if row_price is not None:
                 item_prices.append(row_price)
 
-        if not item_prices:
-            continue
-
-        distinct_prices = {round(float(p), 6) for p in item_prices}
-        if len(distinct_prices) == 1:
-            return item_prices[0]
-
-        # Multi-item specification with different unit prices has no single constant unit price;
-        # keep the Excel formula in AN instead of arbitrarily hardcoding the first row's price.
+    if not item_prices:
         return None
 
+    distinct_prices = {round(float(p), 6) for p in item_prices}
+    if len(distinct_prices) == 1:
+        return item_prices[0]
+
+    # Multi-item or multi-table specification with different unit prices has no single constant unit price;
+    # keep the Excel formula in AN instead of arbitrarily hardcoding the first price seen.
     return None
 
 

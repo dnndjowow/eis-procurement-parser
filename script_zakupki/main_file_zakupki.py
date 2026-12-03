@@ -380,6 +380,25 @@ def format_formula_number(value):
     return str(value).replace(",", ".")
 
 
+from dataclasses import dataclass
+
+
+@dataclass
+class ZakupkiRunResult:
+    output_excel_path: Path | None = None
+    processed_count: int = 0
+    errors_count: int = 0
+    warnings_count: int = 0
+
+    @property
+    def status(self):
+        if self.output_excel_path is None:
+            return "error"
+        if self.errors_count > 0:
+            return "partial"
+        return "ok"
+
+
 def run_main(
     input_dir=INPUT_DIR,
     output_dir=OUTPUT_DIR,
@@ -388,6 +407,7 @@ def run_main(
     word_paths=None,
     write_enabled=True,
     timestamp=None,
+    summary_out=None,
 ):
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
@@ -395,11 +415,15 @@ def run_main(
 
     if not template_path.exists():
         print(f"ERR: не найден шаблон закупок: {template_path}")
+        if summary_out is not None:
+            summary_out.update({"output_excel_path": None, "processed": 0, "errors": 1, "warnings": 0})
         return None
 
     word_files = collect_word_files(input_dir, word_paths)
     if not word_files:
         print(f"ERR: Word-файлы закупок не найдены: {input_dir}")
+        if summary_out is not None:
+            summary_out.update({"output_excel_path": None, "processed": 0, "errors": 1, "warnings": 0})
         return None
 
     print(f"Входная папка: {input_dir}")
@@ -507,6 +531,16 @@ def run_main(
     else:
         print("Проблемных закупок нет")
 
+    if summary_out is not None:
+        summary_out.update(
+            {
+                "output_excel_path": saved_excel_path,
+                "processed": processed,
+                "errors": errors,
+                "warnings": warnings_count,
+            }
+        )
+
     return saved_excel_path
 
 
@@ -549,6 +583,17 @@ def check_purchase_warnings(data, word_data):
     unknown_kbks = data.get("_unknown_kbks", [])
     if unknown_kbks:
         warnings.append(f"неизвестный КБК (отнесен к основному AH): {', '.join(unknown_kbks)}")
+
+    npa_kbk_warning = data.get("_npa_kbk_warning")
+    if not npa_kbk_warning and data.get("P"):
+        from .eis_client import detect_normative_act_kbk_conflict
+
+        npa_kbk_warning = detect_normative_act_kbk_conflict(
+            data.get("P"),
+            kbk_values=(data.get("AH"), data.get("AI")),
+        )
+    if npa_kbk_warning:
+        warnings.append(npa_kbk_warning)
 
     if not data.get("AH") and not data.get("AI"):
         warnings.append(f"не найден КБК для бюджета {budget_label}")
@@ -624,6 +669,7 @@ def main(
     log_path = create_log_path(output_dir, prefix="zakupki", timestamp=timestamp)
     original_stdout = sys.stdout
     saved_excel_path = None
+    summary = {"output_excel_path": None, "processed": 0, "errors": 0, "warnings": 0}
 
     with open(log_path, "w", encoding="utf-8") as log_file:
         sys.stdout = TeeOutput(original_stdout, log_file)
@@ -635,6 +681,7 @@ def main(
                 word_paths=word_paths,
                 write_enabled=write_enabled,
                 timestamp=timestamp,
+                summary_out=summary,
             )
             try:
                 display_log_path = log_path.relative_to(BASE_DIR)
@@ -644,7 +691,12 @@ def main(
         finally:
             sys.stdout = original_stdout
 
-    return saved_excel_path
+    return ZakupkiRunResult(
+        output_excel_path=saved_excel_path,
+        processed_count=summary["processed"],
+        errors_count=summary["errors"],
+        warnings_count=summary["warnings"],
+    )
 
 
 def prepare_workbook_for_recalculation(workbook):

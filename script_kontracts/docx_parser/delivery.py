@@ -386,8 +386,9 @@ def detect_delivery_column_groups(header_rows):
     header_width = max(len(row) for row in header_rows)
     stage_col = None
     delivery_date_col = None
-    total_qty_cols = []
-    breakdown_qty_cols = []
+    explicit_total_cols = []
+    explicit_breakdown_cols = []
+    generic_qty_cols = []
 
     for column_index in range(header_width):
         column_header = ' '.join(
@@ -415,7 +416,7 @@ def detect_delivery_column_groups(header_rows):
             or "ребен" in column_key
             or "получател" in column_key
         )
-        is_total = (
+        is_explicit_total = (
             ("общее" in column_key or "итог" in column_key or "всего" in column_key)
             and not is_breakdown
         )
@@ -427,15 +428,34 @@ def detect_delivery_column_groups(header_rows):
             or is_breakdown
         )
 
-        if is_total:
-            total_qty_cols.append(column_index)
+        if is_explicit_total:
+            explicit_total_cols.append(column_index)
+        elif is_breakdown:
+            explicit_breakdown_cols.append(column_index)
         elif is_quantity:
-            breakdown_qty_cols.append(column_index)
+            generic_qty_cols.append(column_index)
 
-    # If there are multiple breakdown columns AND an explicit total column, keep them separated.
-    # If there are only generic quantity columns (no breakdown, no explicit total), treat them as breakdown.
-    total_qty_cols = [c for c in total_qty_cols if c not in {stage_col, delivery_date_col}]
-    breakdown_qty_cols = [c for c in breakdown_qty_cols if c not in {stage_col, delivery_date_col}]
+    excluded = {stage_col, delivery_date_col}
+    explicit_total_cols = [c for c in explicit_total_cols if c not in excluded]
+    explicit_breakdown_cols = [c for c in explicit_breakdown_cols if c not in excluded]
+    generic_qty_cols = [c for c in generic_qty_cols if c not in excluded]
+
+    # Determine each column's role relative to the whole table header:
+    # - Explicit total + explicit breakdown -> compare total vs breakdown
+    # - Generic "Количество" + explicit breakdown ("дети"/"взрослые") -> generic col IS the total!
+    # - Only generic quantity columns (no breakdown) -> treat as normal quantity columns
+    if explicit_total_cols:
+        total_qty_cols = explicit_total_cols
+        breakdown_qty_cols = explicit_breakdown_cols or generic_qty_cols
+    elif explicit_breakdown_cols and generic_qty_cols:
+        total_qty_cols = generic_qty_cols
+        breakdown_qty_cols = explicit_breakdown_cols
+    elif explicit_breakdown_cols:
+        total_qty_cols = []
+        breakdown_qty_cols = explicit_breakdown_cols
+    else:
+        total_qty_cols = []
+        breakdown_qty_cols = generic_qty_cols
 
     return stage_col, delivery_date_col, total_qty_cols, breakdown_qty_cols
 

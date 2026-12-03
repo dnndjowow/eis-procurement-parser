@@ -274,7 +274,14 @@ def clone_header_sheet(workbook, template_sheet, new_title, insert_index):
     return new_sheet
 
 
-def extract_sheet_rows(values_sheet, styles_sheet, mapping, core_indices):
+def extract_sheet_rows(
+    values_sheet,
+    styles_sheet,
+    mapping,
+    core_indices,
+    uncached_locations=None,
+    sheet_name=None,
+):
     extracted_rows = []
     uncached_formulas = 0
 
@@ -315,8 +322,12 @@ def extract_sheet_rows(values_sheet, styles_sheet, mapping, core_indices):
             row_cells.append((target_col, value, style_cell))
 
         uncached_formulas += row_uncached
+        meaningful = is_meaningful_row(row_values, core_indices)
+        if row_uncached > 0 and uncached_locations is not None:
+            effective_sheet = sheet_name or getattr(styles_sheet, "title", "") or "лист"
+            uncached_locations.append((effective_sheet, row_index, not meaningful))
 
-        if not is_meaningful_row(row_values, core_indices):
+        if not meaningful:
             continue
 
         extracted_rows.append((row_index, row_values, row_cells))
@@ -370,6 +381,7 @@ def build_weekly_report(
     output_wb = load_workbook(template_path, data_only=False)
 
     total_written_rows = 0
+    uncached_locations = []
 
     for section in YEAR_SECTIONS:
         source_name = section["source_sheet"]
@@ -392,7 +404,14 @@ def build_weekly_report(
 
         core_indices = find_core_column_indices(summary_ws)
         npa_col_index = find_npa_column_index(summary_ws)
-        extracted_rows, uncached = extract_sheet_rows(values_ws, styles_ws, mapping, core_indices)
+        extracted_rows, uncached = extract_sheet_rows(
+            values_ws,
+            styles_ws,
+            mapping,
+            core_indices,
+            uncached_locations=uncached_locations,
+            sheet_name=source_name,
+        )
         result.uncached_formula_count += uncached
 
         all_row_cells = [row_cells for _, _, row_cells in extracted_rows]
@@ -469,6 +488,8 @@ def build_weekly_report(
             med_styles_ws,
             med_mapping,
             med_core_indices,
+            uncached_locations=uncached_locations,
+            sheet_name=MED_SHEET_NAME,
         )
         result.uncached_formula_count += med_uncached
         med_row_cells = [row_cells for _, _, row_cells in med_extracted]
@@ -488,8 +509,20 @@ def build_weekly_report(
             result.sheet_row_counts[MED_SHEET_NAME] = 0
 
     if result.uncached_formula_count:
+        location_parts = []
+        if uncached_locations:
+            by_sheet = {}
+            for s_name, r_idx, dropped in uncached_locations:
+                label = f"{r_idx} (строка пропущена)" if dropped else str(r_idx)
+                by_sheet.setdefault(s_name, []).append(label)
+            for s_name, row_labels in by_sheet.items():
+                preview = ", ".join(row_labels[:10])
+                if len(row_labels) > 10:
+                    preview += f" и ещё {len(row_labels) - 10}"
+                location_parts.append(f"лист «{s_name}», строки: {preview}")
+        details_suffix = f" ({'; '.join(location_parts)})" if location_parts else ""
         result.warnings.append(
-            f"найдено {result.uncached_formula_count} формул без сохраненного значения; "
+            f"найдено {result.uncached_formula_count} формул без сохраненного значения{details_suffix}; "
             "если в отчете есть пустые расчетные ячейки, открой и пересохрани исходную Публикацию в Excel"
         )
 

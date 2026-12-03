@@ -257,17 +257,19 @@ def parse_eis_by_notice_number(
         _save_json_file(path_json, chosen)
         return chosen
 
-    chosen = parsed_candidates[0]
     registry_list = [
-        str(c.get("eis", {}).get("Номер реестровой записи контракта") or c.get("eis", {}).get("URL страницы") or "")
+        str(
+            c.get("eis", {}).get("Номер реестровой записи контракта")
+            or c.get("eis", {}).get("Номер контракта")
+            or c.get("eis", {}).get("URL страницы")
+            or ""
+        )
         for c in parsed_candidates
     ]
-    chosen["_eis_warning"] = (
+    raise ValueError(
         f"в ЕИС найдено несколько карточек контракта ({len(contract_urls)}: {', '.join(registry_list)}); "
-        "не удалось однозначно сопоставить с договором, выбрана первая по дате обновления — проверь вручную"
+        "не удалось однозначно сопоставить с договором, автоматическое объединение остановлено"
     )
-    _save_json_file(path_json, chosen)
-    return chosen
 
 # Основная функция для парсинга страницы
 def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):

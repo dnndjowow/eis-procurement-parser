@@ -1,5 +1,6 @@
 import atexit
 import hashlib
+import io
 import re
 import shutil
 import tempfile
@@ -43,8 +44,54 @@ def _decode_zip_name(info: zipfile.ZipInfo) -> str:
     return raw
 
 
+MAX_ZIP_NESTING_DEPTH = 3
+
+
+def _extract_docx_from_zip_bytes(
+    zip_bytes: bytes,
+    extract_root: Path,
+    extracted: list[Path],
+    depth: int = 0,
+) -> None:
+    if depth > MAX_ZIP_NESTING_DEPTH:
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                decoded = _decode_zip_name(info).replace("\\", "/")
+                parts = [p for p in decoded.split("/") if p]
+                if not parts or any(p == "__MACOSX" for p in parts):
+                    continue
+                base_name = Path(parts[-1]).name
+                if base_name.startswith("._") or base_name.startswith("~$"):
+                    continue
+                candidate_name = Path(base_name)
+                if candidate_name.suffix.lower() == ".zip":
+                    try:
+                        nested_bytes = archive.read(info)
+                    except Exception:
+                        continue
+                    _extract_docx_from_zip_bytes(nested_bytes, extract_root, extracted, depth=depth + 1)
+                    continue
+                if not is_docx_file(candidate_name):
+                    continue
+                target = extract_root / base_name
+                if target.exists():
+                    digest = hashlib.sha1(decoded.encode("utf-8", errors="replace")).hexdigest()[:6]
+                    target = extract_root / f"{candidate_name.stem}_{digest}{candidate_name.suffix}"
+                try:
+                    target.write_bytes(archive.read(info))
+                except Exception:
+                    continue
+                extracted.append(target)
+    except Exception:
+        return
+
+
 def _iter_docx_files_including_zips(files_dir: Path) -> list[Path]:
-    """Return top-level .docx files plus .docx files extracted from .zip archives in files_dir."""
+    """Return top-level .docx files plus .docx files extracted from (possibly nested) .zip archives."""
     files_dir = Path(files_dir)
     if not files_dir.exists():
         return []
@@ -68,27 +115,7 @@ def _iter_docx_files_including_zips(files_dir: Path) -> list[Path]:
         extract_root = Path(tempfile.mkdtemp(prefix="eis_cli_zip_"))
         _TEMP_EXTRACT_ROOTS.append(extract_root)
         try:
-            with zipfile.ZipFile(zip_path, "r") as archive:
-                for info in archive.infolist():
-                    if info.is_dir():
-                        continue
-                    decoded = _decode_zip_name(info).replace("\\", "/")
-                    parts = [p for p in decoded.split("/") if p]
-                    if not parts or any(p == "__MACOSX" for p in parts):
-                        continue
-                    base_name = Path(parts[-1]).name
-                    candidate_name = Path(base_name)
-                    if not is_docx_file(candidate_name):
-                        continue
-                    target = extract_root / base_name
-                    if target.exists():
-                        digest = hashlib.sha1(decoded.encode("utf-8", errors="replace")).hexdigest()[:6]
-                        target = extract_root / f"{candidate_name.stem}_{digest}{candidate_name.suffix}"
-                    try:
-                        target.write_bytes(archive.read(info))
-                    except Exception:
-                        continue
-                    extracted.append(target)
+            _extract_docx_from_zip_bytes(zip_path.read_bytes(), extract_root, extracted, depth=0)
         except Exception:
             extracted = []
 

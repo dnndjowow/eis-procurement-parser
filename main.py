@@ -111,19 +111,29 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_INVALID_USAGE = 2
+EXIT_PARTIAL = 3
+
+
 def get_cli_exit_code(result):
-    """Return 0 when an Excel file was produced, or 1 on total failure (no output Excel)."""
+    """Return 0 on full success, 3 on partial success (Excel created with item errors), 1 on total failure."""
     if result is None:
-        return 1
+        return EXIT_ERROR
 
     if isinstance(result, Path):
-        return 0 if result.exists() else 1
+        return EXIT_OK if result.exists() else EXIT_ERROR
 
     output_excel = getattr(result, "output_excel_path", None)
-    if output_excel is not None:
-        return 0 if Path(output_excel).exists() else 1
+    if output_excel is None or not Path(output_excel).exists():
+        return EXIT_ERROR
 
-    return 1
+    errors_count = int(getattr(result, "errors_count", 0) or 0)
+    if errors_count > 0 or getattr(result, "status", None) == "partial":
+        return EXIT_PARTIAL
+
+    return EXIT_OK
 
 
 def main(argv=None):

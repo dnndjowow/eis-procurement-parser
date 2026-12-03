@@ -149,16 +149,35 @@ def extract_allowed_applications_count(doc: Document, full_text: str) -> str:
         return str(admitted_count)
 
     full_text_lower = full_text.lower()
-    if re.search(r'подан[аоы]?\s+только\s+одн[а-я]*\s+заявк', full_text_lower):
-        if not re.search(r'не\s+соответствует\s+требованиям|отклонен[аоы]?', full_text_lower):
-            return "1"
+    has_rejection_text = bool(
+        re.search(
+            r'\bне\s+соответствует\s+требованиям|\bпризнан[аоы]?\s+не\s+соответствующ|\bотклонен[аоы]?',
+            full_text_lower,
+        )
+    )
 
-    if re.search(r'только\s+одн[а-я]*\s+заявк[а-я\s]+соответствует\s+требованиям', full_text_lower):
+    if re.search(
+        r'только\s+одн[а-я]*\s+заявк[а-я\s]{0,30}\bне\s+соответствует\s+требованиям',
+        full_text_lower,
+    ):
+        return "0"
+
+    if re.search(r'подан[аоы]?\s+только\s+одн[а-я]*\s+заявк', full_text_lower):
+        if has_rejection_text:
+            return "0"
         return "1"
 
-    if 'единственной заявки' in full_text_lower:
-        if not re.search(r'не\s+соответствует\s+требованиям|отклонен[аоы]?', full_text_lower):
+    if re.search(
+        r'только\s+одн[а-я]*\s+заявк[а-я\s]{0,30}соответствует\s+требованиям',
+        full_text_lower,
+    ):
+        if not has_rejection_text:
             return "1"
+
+    if 'единственной заявки' in full_text_lower:
+        if has_rejection_text:
+            return "0"
+        return "1"
 
     return "-"
 
