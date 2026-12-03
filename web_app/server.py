@@ -553,6 +553,7 @@ class JobManager:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
 
         proc = subprocess.Popen(
             cmd,
@@ -713,7 +714,7 @@ def build_handler(job_manager, static_dir=STATIC_DIR):
                 return self._send_file(candidate)
 
             if path == "/api/health":
-                return self._send_json({"status": "ok", "host": get_local_ip()})
+                return self._send_json({"status": "ok", "app": "eis-parser", "host": get_local_ip()})
 
             if path == "/api/jobs":
                 return self._send_json({"jobs": job_manager.list_jobs()})
@@ -791,10 +792,15 @@ def get_local_ip():
         return "127.0.0.1"
 
 
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR allows two listeners on the same port; disable it there.
+    allow_reuse_address = os.name != "nt"
+
+
 def create_server(host="0.0.0.0", port=8000, runs_dir=RUNS_DIR, runner=None):
     job_manager = JobManager(runs_dir=runs_dir, runner=runner, start_worker=True)
     handler = build_handler(job_manager)
-    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd = LocalThreadingHTTPServer((host, port), handler)
     httpd.job_manager = job_manager
     return httpd
 
@@ -811,19 +817,82 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _is_our_server_running(port, timeout=1.0):
+    import http.client
+
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            return False
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+        return payload.get("status") == "ok" and payload.get("app") == "eis-parser"
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def bind_server_with_fallback(host="0.0.0.0", port=8000, runs_dir=RUNS_DIR, runner=None, max_tries=20):
+    """Bind server on port; if already running our app, report it; else try next free port."""
+    if port > 0 and _is_our_server_running(port):
+        return None, port, True
+
+    try:
+        httpd = create_server(host=host, port=port, runs_dir=runs_dir, runner=runner)
+        return httpd, httpd.server_address[1], False
+    except OSError as first_exc:
+        if port > 0 and _is_our_server_running(port):
+            return None, port, True
+        if port == 0:
+            raise
+        for candidate in range(port + 1, port + max_tries + 1):
+            try:
+                httpd = create_server(host=host, port=candidate, runs_dir=runs_dir, runner=runner)
+                return httpd, httpd.server_address[1], False
+            except OSError:
+                continue
+        raise first_exc
+
+
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     args = parse_args(argv)
-    httpd = create_server(host=args.host, port=args.port)
-    lan_ip = get_local_ip()
-    local_url = f"http://127.0.0.1:{args.port}"
-    lan_url = f"http://{lan_ip}:{args.port}"
+    httpd, bound_port, already_running = bind_server_with_fallback(host=args.host, port=args.port)
+    local_url = f"http://127.0.0.1:{bound_port}"
+
+    if already_running:
+        print("=" * 60)
+        print(f"Веб-сервис «Парсер ЕИС» уже запущен на {local_url}")
+        print("Открываем его в браузере...")
+        print("=" * 60)
+        if args.open:
+            webbrowser.open(local_url)
+        return
+
+    lan_ip = get_local_ip() if args.host not in ("127.0.0.1", "localhost") else "127.0.0.1"
+    lan_url = f"http://{lan_ip}:{bound_port}"
 
     print("=" * 60)
     print("Локальный веб-сервис «Парсер ЕИС» запущен!")
     print(f"  На этом ПК:          {local_url}")
-    if lan_ip != "127.0.0.1":
+    if args.host not in ("127.0.0.1", "localhost") and lan_ip != "127.0.0.1":
         print(f"  Для коллег в сети:   {lan_url}")
-    print("  Остановка сервера:   Ctrl + C")
+    print("  Не закрывайте это окно, пока работаете с сайтом.")
+    print("  Остановка сервера:   Ctrl + C или закройте окно")
     print("=" * 60)
 
     if args.open:

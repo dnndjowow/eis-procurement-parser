@@ -1,0 +1,107 @@
+name: Build Portable Windows Bundle
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build EIS-Parser-Windows.zip
+        run: python scripts/build_windows_portable.py --output dist/EIS-Parser-Windows.zip
+
+      - name: Smoke-test portable bundle on Windows (Cyrillic path with spaces)
+        shell: pwsh
+        run: |
+          $testDir = Join-Path $env:TEMP "Тест Парсер ЕИС"
+          if (Test-Path $testDir) { Remove-Item -Recurse -Force $testDir }
+          Expand-Archive -Path "dist/EIS-Parser-Windows.zip" -DestinationPath $testDir -Force
+
+          $bundleDir = Join-Path $testDir "EIS-Parser"
+          $py = Join-Path $bundleDir "python\python.exe"
+          if (-not (Test-Path $py)) { throw "Embedded python.exe not found" }
+
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+
+          # 1. Verify all core modules import cleanly from embedded Python
+          & $py -c "import web_app.server, web_app.worker, script_kontracts.main_file_kontract, script_zakupki.main_file_zakupki, script_weekly_report.main_file_report; print('PORTABLE IMPORTS OK')"
+          if ($LASTEXITCODE -ne 0) { throw "Import smoke test failed" }
+
+          # 2. Verify live HTTP server starts and answers /api/health and /
+          $proc = Start-Process -FilePath $py -ArgumentList "-m","web_app.server","--host","127.0.0.1","--port","18080" -WorkingDirectory $bundleDir -PassThru -NoNewWindow
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 300
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:18080/api/health" -TimeoutSec 2
+                if ($health.status -eq "ok") {
+                  $ok = $true
+                  break
+                }
+              } catch {}
+            }
+            if (-not $ok) { throw "Server did not become healthy on port 18080" }
+            $homeResp = Invoke-WebRequest -Uri "http://127.0.0.1:18080/" -TimeoutSec 5
+            if ($homeResp.StatusCode -ne 200) { throw "Home page returned $($homeResp.StatusCode)" }
+            Write-Host "PORTABLE SERVER SMOKE TEST OK"
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EIS-Parser-Windows
+          path: dist/EIS-Parser-Windows.zip
+          retention-days: 30
+
+      - name: Publish rolling latest GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "portable-latest" }
+          $title = if ($env:GITHUB_REF_TYPE -eq "tag") { "Парсер ЕИС $tag (Windows)" } else { "Парсер ЕИС — портативная сборка для Windows" }
+          $notes = @"
+          Портативная версия «Парсер ЕИС» для Windows (64-bit). Установка Python и права администратора не требуются.
+
+          ### Как запустить:
+          1. Скачайте **EIS-Parser-Windows.zip** ниже.
+          2. Распакуйте архив в любую папку (не запускайте изнутри ZIP!).
+          3. Откройте папку **EIS-Parser** и дважды кликните **Запуск.bat**.
+          4. Сайт откроется в браузере автоматически.
+
+          Собрано из коммита ``$($env:GITHUB_SHA.Substring(0, 7))``.
+          "@
+
+          $exists = $false
+          try {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag "dist/EIS-Parser-Windows.zip" --clobber
+            gh release edit $tag --title $title --notes $notes --latest
+          } else {
+            gh release create $tag "dist/EIS-Parser-Windows.zip" --title $title --notes $notes --latest
+          }

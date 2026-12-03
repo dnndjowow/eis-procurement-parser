@@ -230,6 +230,95 @@ class WebAppTests(unittest.TestCase):
             finally:
                 manager.stop()
 
+    def test_bind_server_with_fallback_detects_already_running_and_busy_port(self):
+        from unittest import mock
+
+        # 1. Port already running our app -> returns (None, port, True)
+        with mock.patch.object(web_server, "_is_our_server_running", return_value=True):
+            httpd, bound_port, already_running = web_server.bind_server_with_fallback(
+                host="127.0.0.1",
+                port=8000,
+            )
+        self.assertIsNone(httpd)
+        self.assertEqual(bound_port, 8000)
+        self.assertTrue(already_running)
+
+        # 2. Port occupied by another program -> falls back to next free port
+        fake_httpd = mock.Mock()
+        fake_httpd.server_address = ("127.0.0.1", 8002)
+
+        def fake_create_server(host, port, runs_dir=None, runner=None):
+            if port in (8000, 8001):
+                raise OSError("Address already in use")
+            return fake_httpd
+
+        with (
+            mock.patch.object(web_server, "_is_our_server_running", return_value=False),
+            mock.patch.object(web_server, "create_server", side_effect=fake_create_server),
+        ):
+            httpd2, bound_port2, already_running2 = web_server.bind_server_with_fallback(
+                host="127.0.0.1",
+                port=8000,
+            )
+        self.assertIs(httpd2, fake_httpd)
+        self.assertEqual(bound_port2, 8002)
+        self.assertFalse(already_running2)
+
+        # 3. Verify _is_our_server_running validates app identifier cleanly
+        fake_resp = mock.Mock(status=200)
+        fake_resp.read.return_value = b'{"status": "ok", "app": "eis-parser"}'
+        fake_conn = mock.Mock()
+        fake_conn.getresponse.return_value = fake_resp
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            self.assertTrue(web_server._is_our_server_running(8000))
+
+        fake_other = mock.Mock(status=200)
+        fake_other.read.return_value = b'{"status": "ok", "app": "other-service"}'
+        fake_conn.getresponse.return_value = fake_other
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            self.assertFalse(web_server._is_our_server_running(8000))
+
+    def test_build_windows_portable_zip_structure_and_pth(self):
+        from scripts import build_windows_portable as builder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_embed_zip = tmp_path / "python-3.12.10-embed-amd64.zip"
+            with zipfile.ZipFile(fake_embed_zip, "w") as zf:
+                zf.writestr("python.exe", b"MZ-dummy")
+                zf.writestr("python312.zip", b"PK-dummy")
+                zf.writestr("python312._pth", "python312.zip\r\n.\r\n#import site\r\n")
+
+            out_zip = tmp_path / "EIS-Parser-Windows.zip"
+            builder.build_portable_zip(
+                output_zip=out_zip,
+                python_zip_path=fake_embed_zip,
+                skip_pip=True,
+            )
+
+            self.assertTrue(out_zip.is_file())
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("EIS-Parser/Запуск.bat", names)
+                self.assertIn("EIS-Parser/Запуск_для_сети.bat", names)
+                self.assertIn("EIS-Parser/ИНСТРУКЦИЯ.txt", names)
+                self.assertIn("EIS-Parser/python/python.exe", names)
+                self.assertIn("EIS-Parser/web_app/server.py", names)
+                self.assertIn("EIS-Parser/web_app/worker.py", names)
+                self.assertIn("EIS-Parser/templates/kontracts_template.xlsx", names)
+                self.assertIn("EIS-Parser/certs/eis_cacert.pem", names)
+                self.assertFalse(any("__pycache__" in n for n in names))
+
+                pth_text = zf.read("EIS-Parser/python/python312._pth").decode("ascii")
+                self.assertIn("..", pth_text.splitlines())
+                self.assertIn(r"Lib\site-packages", pth_text.splitlines())
+                self.assertIn("import site", pth_text.splitlines())
+                self.assertNotIn("#import site", pth_text)
+
+                bat_text = zf.read("EIS-Parser/Запуск.bat").decode("utf-8")
+                self.assertIn("--host 127.0.0.1", bat_text)
+                self.assertIn("PYTHONUTF8=1", bat_text)
+
 
 if __name__ == "__main__":
     unittest.main()

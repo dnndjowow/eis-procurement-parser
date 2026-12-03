@@ -2,7 +2,21 @@
 
 First version of an automated reporting script that extracts procurement and contract data from the Unified Information System (EIS) and text/Word documents, and populates Excel reports based on the extracted data (`input/` → `output/`).
 
-## Установка
+## Быстрый запуск на Windows (без установки Python)
+
+Для запуска на любом рабочем ПК Windows (64-bit) без установки Python, Git и прав администратора собирается готовый портативный архив **EIS-Parser-Windows.zip** со встроенным Python 3.12 и всеми зависимостями:
+
+1. Скачайте свежий `EIS-Parser-Windows.zip` из раздела **Releases** репозитория (`releases/latest`).
+2. Распакуйте архив в любую папку (не запускайте изнутри ZIP).
+3. Откройте папку `EIS-Parser` и дважды нажмите **`Запуск.bat`** — сайт автоматически откроется в браузере.
+
+Если нужно собрать портативный архив вручную:
+
+```bash
+python scripts/build_windows_portable.py --output dist/EIS-Parser-Windows.zip
+```
+
+## Установка (для разработки)
 
 Проект проверен с Python 3.12. Команды выполняются из корня проекта.
 
