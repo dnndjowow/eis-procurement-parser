@@ -277,18 +277,53 @@ def normalize_decision_number(value):
 
 
 def extract_decision_date(text):
-    match = re.search(r"\b(\d{2}\.\d{2}\.20\d{2})\s+Москва\b", text)
-    if match:
-        return match.group(1)
+    # 1. Явная дата рядом с городом в шапке ("01.03.2026 Москва", "01.03.2026 г. Казань")
+    header_city_match = re.search(
+        r"\b(\d{2}\.\d{2}\.20\d{2})\s+(?:г\.\s*)?(?:Москва|[А-ЯЁ][а-яё-]{2,})\b",
+        text[:800],
+    )
+    if header_city_match:
+        return header_city_match.group(1)
 
-    dates = []
-    for value in re.findall(r"\b\d{2}\.\d{2}\.20\d{2}\b", text):
+    # 2. Явный реквизит решения ("Решение ... от 01.03.2026", "Дата принятия решения: 01.03.2026")
+    labeled_patterns = (
+        r"дата\s+(?:принятия|вынесения|изготовления)?\s*решения[^0-9\n]{0,30}(\d{2}\.\d{2}\.20\d{2})",
+        r"решени[ея]\s+(?:по\s+делу[^.\n]{0,80}?)?от\s+[«\"]?(\d{2}\.\d{2}\.20\d{2})",
+        r"резолютивн\w+\s+част\w+\s+решени\w+[^.\n]{0,60}?(\d{2}\.\d{2}\.20\d{2})",
+    )
+    for pattern in labeled_patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+
+    # 3. Резерв: даты в шапке документа (первые 600 символов), исключая сроки исполнения ("до ...", "не позднее ...")
+    header = text[:600]
+    deadline_markers = ("в срок до", "не позднее", "исполнить", "срок исполнения")
+    header_dates = []
+    for match in re.finditer(r"\b(\d{2}\.\d{2}\.20\d{2})\b", header):
+        before = header[max(0, match.start() - 40):match.start()].lower()
+        if any(marker in before for marker in deadline_markers) or re.search(r"\bдо\s*$", before.strip()):
+            continue
         try:
-            dates.append(datetime.strptime(value, "%d.%m.%Y").date())
+            header_dates.append(datetime.strptime(match.group(1), "%d.%m.%Y").date())
         except ValueError:
             continue
 
-    if not dates:
+    if header_dates:
+        return header_dates[0].strftime("%d.%m.%Y")
+
+    # 4. Крайний резерв: самая ранняя дата документа (без сроков исполнения)
+    fallback_dates = []
+    for match in re.finditer(r"\b(\d{2}\.\d{2}\.20\d{2})\b", text):
+        before = text[max(0, match.start() - 40):match.start()].lower()
+        if any(marker in before for marker in deadline_markers) or re.search(r"\bдо\s*$", before.strip()):
+            continue
+        try:
+            fallback_dates.append(datetime.strptime(match.group(1), "%d.%m.%Y").date())
+        except ValueError:
+            continue
+
+    if not fallback_dates:
         return ""
 
-    return max(dates).strftime("%d.%m.%Y")
+    return min(fallback_dates).strftime("%d.%m.%Y")

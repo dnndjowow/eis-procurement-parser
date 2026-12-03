@@ -173,11 +173,14 @@ def enrich_normative_act(act, kbk_values=(), is_quotation=False):
         return act
 
     if re.match(r"^1512\b", text):
+        has_tub = bool(re.search(r"\bтуб\b", text, flags=re.IGNORECASE))
+        has_vich = bool(re.search(r"\bвич\b", text, flags=re.IGNORECASE))
         kbk_text = " ".join(str(value or "") for value in kbk_values)
-        if "2007" in kbk_text and not re.search(r"\bтуб\b", text, flags=re.IGNORECASE):
-            text = re.sub(r"^(1512)\b", r"\1 туб", text, count=1)
-        elif "2005" in kbk_text and not re.search(r"\bвич\b", text, flags=re.IGNORECASE):
-            text = re.sub(r"^(1512)\b", r"\1 вич", text, count=1)
+        if not has_tub and not has_vich:
+            if "2007" in kbk_text:
+                text = re.sub(r"^(1512)\b", r"\1 туб", text, count=1)
+            elif "2005" in kbk_text:
+                text = re.sub(r"^(1512)\b", r"\1 вич", text, count=1)
 
     if is_quotation and not re.search(r"(?:^|\s)зк$", text, flags=re.IGNORECASE):
         text = f"{text} зк"
@@ -386,27 +389,75 @@ def parse_security_percent(value):
     return parse_number(match.group(1))
 
 
+def _is_financing_total_row(cells):
+    first_text = normalize_text(cells[0]).lower() if cells else ""
+    return (
+        first_text.startswith("итого")
+        or first_text.startswith("всего")
+        or "итого по" in first_text
+        or first_text == "итог"
+    )
+
+
+def _is_financing_subtotal_row(cells):
+    first_text = normalize_text(cells[0]).lower() if cells else ""
+    return "промежуточн" in first_text or "в том числе" in first_text or "в т.ч." in first_text
+
+
 def parse_financing(soup):
     result = {"X": 0, "Y": 0, "Z": 0}
     table = find_financing_table(soup)
     if not table:
         return result
 
-    headers = [normalize_text(cell.get_text(" ")) for cell in table.find_all("tr")[0].find_all(["th", "td"])]
     rows = table.find_all("tr")
     if len(rows) < 2:
         return result
 
-    values = [normalize_text(cell.get_text(" ")) for cell in rows[1].find_all(["th", "td"])]
-    yearly_amounts = []
-
-    for header, value in zip(headers, values):
+    headers = [normalize_text(cell.get_text(" ")) for cell in rows[0].find_all(["th", "td"])]
+    year_columns = []
+    for index, header in enumerate(headers):
         year_match = re.search(r"На\s+(\d{4})\s+год", header)
-        if not year_match:
-            continue
-        amount = parse_number(value) or 0
-        if amount:
-            yearly_amounts.append((int(year_match.group(1)), amount))
+        if year_match:
+            year_columns.append((index, int(year_match.group(1))))
+
+    if not year_columns:
+        return result
+
+    data_rows = []
+    for tr in rows[1:]:
+        cells = [normalize_text(cell.get_text(" ")) for cell in tr.find_all(["th", "td"])]
+        if any(cells):
+            data_rows.append(cells)
+
+    if not data_rows:
+        return result
+
+    # Prefer an explicit final total row ("Итого"/"Всего") if present; otherwise sum all source rows.
+    total_rows = [r for r in data_rows if _is_financing_total_row(r)]
+    yearly_totals = {year: 0 for _, year in year_columns}
+
+    if total_rows:
+        chosen_row = total_rows[-1]
+        for col_idx, year in year_columns:
+            if col_idx < len(chosen_row):
+                amount = parse_number(chosen_row[col_idx]) or 0
+                yearly_totals[year] = amount
+    else:
+        for row_cells in data_rows:
+            if _is_financing_subtotal_row(row_cells):
+                continue
+            for col_idx, year in year_columns:
+                if col_idx < len(row_cells):
+                    amount = parse_number(row_cells[col_idx]) or 0
+                    yearly_totals[year] = round(yearly_totals[year] + amount, 2)
+
+    yearly_amounts = [
+        (year, int(amount) if float(amount).is_integer() else amount)
+        for _, year in year_columns
+        for amount in (yearly_totals[year],)
+        if amount
+    ]
 
     if yearly_amounts:
         result["B"] = "-".join(str(year) for year, _ in yearly_amounts)

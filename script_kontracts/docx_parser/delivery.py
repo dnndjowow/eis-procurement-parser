@@ -179,6 +179,12 @@ def parse_date(value: str) -> Optional[date]:
         if parsed is not None:
             return parsed
 
+    for match in re.finditer(r'(\d{4})-(\d{2})-(\d{2})', text):
+        year, month, day = map(int, match.groups())
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            return parsed
+
     for match in re.finditer(
         r'[«"]?(\d{1,2})[»"]?\s+'
         r'(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)'
@@ -201,6 +207,12 @@ def parse_all_date_matches(value: str) -> List[tuple[date, int, int]]:
 
     for match in re.finditer(r'(\d{2})\.(\d{2})\.(\d{4})', text):
         day, month, year = map(int, match.groups())
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            dates.append((parsed, match.start(), match.end()))
+
+    for match in re.finditer(r'(\d{4})-(\d{2})-(\d{2})', text):
+        year, month, day = map(int, match.groups())
         parsed = _safe_date(year, month, day)
         if parsed is not None:
             dates.append((parsed, match.start(), match.end()))
@@ -246,7 +258,10 @@ def extract_table_data(doc: Document) -> List[List[List[str]]]:
 
 
 def parse_delivery_stage_table(doc: Document) -> Dict[str, object]:
-    result = {}
+    result: Dict[str, object] = {}
+    stage_quantities: Dict[str, list[int]] = {}
+    stage_dates: Dict[str, list[date]] = {}
+    delivery_warnings: list[str] = []
 
     for table_data in extract_table_data(doc):
         header_index = -1
@@ -260,7 +275,7 @@ def parse_delivery_stage_table(doc: Document) -> Dict[str, object]:
             continue
 
         header_rows = table_data[header_index:header_index + 3]
-        stage_col, delivery_date_col, quantity_cols = detect_delivery_columns(header_rows)
+        stage_col, delivery_date_col, total_qty_cols, breakdown_qty_cols = detect_delivery_column_groups(header_rows)
         if stage_col is None or delivery_date_col is None:
             continue
 
@@ -274,24 +289,32 @@ def parse_delivery_stage_table(doc: Document) -> Dict[str, object]:
 
             delivery_dates = parse_all_dates(row[delivery_date_col])
             if delivery_dates:
-                result[f"Срок поставки по {STAGE_FIELD_SUFFIXES[stage]}"] = delivery_dates[-1]
+                stage_dates.setdefault(stage, []).append(delivery_dates[-1])
 
-            quantity_cells = [
-                row[column]
-                for column in quantity_cols
-                if len(row) > column
-            ]
-            if not quantity_cells:
-                quantity_cells = row[delivery_date_col + 1:]
+            row_qty, row_warn = extract_row_stage_quantity(
+                row,
+                stage,
+                delivery_date_col,
+                total_qty_cols,
+                breakdown_qty_cols,
+            )
+            if row_warn and row_warn not in delivery_warnings:
+                delivery_warnings.append(row_warn)
+            if row_qty is not None:
+                stage_quantities.setdefault(stage, []).append(row_qty)
 
-            quantities = [parse_stage_quantity(cell) for cell in quantity_cells]
-            quantities = [
-                quantity
-                for quantity in quantities
-                if quantity is not None
-            ]
-            if quantities:
-                result[f"Количество товара по {STAGE_FIELD_SUFFIXES[stage]}"] = sum(quantities)
+    for stage, dates_list in stage_dates.items():
+        unique_dates = sorted(set(dates_list))
+        result[f"Срок поставки по {STAGE_FIELD_SUFFIXES[stage]}"] = unique_dates[-1]
+        if len(unique_dates) > 1:
+            formatted = ", ".join(d.strftime("%d.%m.%Y") for d in unique_dates)
+            delivery_warnings.append(
+                f"по {STAGE_FIELD_SUFFIXES[stage]} найдено несколько строк с разными сроками поставки ({formatted}); "
+                f"взят позднейший {unique_dates[-1].strftime('%d.%m.%Y')}"
+            )
+
+    for stage, qty_list in stage_quantities.items():
+        result[f"Количество товара по {STAGE_FIELD_SUFFIXES[stage]}"] = sum(qty_list)
 
     stage_quantity_fields = [
         f"Количество товара по {STAGE_FIELD_SUFFIXES[stage]}"
@@ -305,7 +328,50 @@ def parse_delivery_stage_table(doc: Document) -> Dict[str, object]:
     if total_quantity:
         result["Общее количество товара"] = total_quantity
 
+    if delivery_warnings:
+        result["_delivery_warnings"] = delivery_warnings
+
     return result
+
+
+def extract_row_stage_quantity(row, stage, delivery_date_col, total_qty_cols, breakdown_qty_cols):
+    total_vals = [
+        q
+        for q in (parse_stage_quantity(row[col]) for col in total_qty_cols if len(row) > col)
+        if q is not None
+    ]
+    breakdown_vals = [
+        q
+        for q in (parse_stage_quantity(row[col]) for col in breakdown_qty_cols if len(row) > col)
+        if q is not None
+    ]
+
+    if total_vals and breakdown_vals:
+        total_sum = sum(total_vals)
+        breakdown_sum = sum(breakdown_vals)
+        warning = None
+        if total_sum != breakdown_sum:
+            warning = (
+                f"по {STAGE_FIELD_SUFFIXES[stage]} общий объём ({total_sum}) "
+                f"не равен сумме разбивки ({breakdown_sum})"
+            )
+        return total_sum, warning
+
+    if total_vals:
+        return sum(total_vals), None
+    if breakdown_vals:
+        return sum(breakdown_vals), None
+
+    if not total_qty_cols and not breakdown_qty_cols:
+        fallback_vals = [
+            q
+            for q in (parse_stage_quantity(cell) for cell in row[delivery_date_col + 1:])
+            if q is not None
+        ]
+        if fallback_vals:
+            return sum(fallback_vals), None
+
+    return None, None
 
 
 def is_delivery_header_text(row_text: str) -> bool:
@@ -316,11 +382,12 @@ def is_delivery_header_text(row_text: str) -> bool:
     return has_stage and has_delivery and has_deadline
 
 
-def detect_delivery_columns(header_rows):
+def detect_delivery_column_groups(header_rows):
     header_width = max(len(row) for row in header_rows)
     stage_col = None
     delivery_date_col = None
-    quantity_cols = []
+    total_qty_cols = []
+    breakdown_qty_cols = []
 
     for column_index in range(header_width):
         column_header = ' '.join(
@@ -338,21 +405,46 @@ def detect_delivery_columns(header_rows):
             and ("поставк" in column_key or "отгрузк" in column_key)
         ):
             delivery_date_col = column_index
-        if (
+
+        if column_index in {stage_col, delivery_date_col}:
+            continue
+
+        is_breakdown = (
+            "дет" in column_key
+            or "взросл" in column_key
+            or "ребен" in column_key
+            or "получател" in column_key
+        )
+        is_total = (
+            ("общее" in column_key or "итог" in column_key or "всего" in column_key)
+            and not is_breakdown
+        )
+        is_quantity = (
             "количеств" in column_key
             or "поставляем" in column_key
             or "объем" in column_key
             or "общее" in column_key
-        ):
-            quantity_cols.append(column_index)
+            or is_breakdown
+        )
 
-    quantity_cols = [
-        column
-        for column in quantity_cols
-        if column not in {stage_col, delivery_date_col}
-    ]
+        if is_total:
+            total_qty_cols.append(column_index)
+        elif is_quantity:
+            breakdown_qty_cols.append(column_index)
 
-    return stage_col, delivery_date_col, quantity_cols
+    # If there are multiple breakdown columns AND an explicit total column, keep them separated.
+    # If there are only generic quantity columns (no breakdown, no explicit total), treat them as breakdown.
+    total_qty_cols = [c for c in total_qty_cols if c not in {stage_col, delivery_date_col}]
+    breakdown_qty_cols = [c for c in breakdown_qty_cols if c not in {stage_col, delivery_date_col}]
+
+    return stage_col, delivery_date_col, total_qty_cols, breakdown_qty_cols
+
+
+def detect_delivery_columns(header_rows):
+    stage_col, delivery_date_col, total_qty_cols, breakdown_qty_cols = detect_delivery_column_groups(header_rows)
+    if total_qty_cols:
+        return stage_col, delivery_date_col, total_qty_cols
+    return stage_col, delivery_date_col, breakdown_qty_cols
 
 
 def extract_clause_text(doc: Document, clause_number: str) -> str:

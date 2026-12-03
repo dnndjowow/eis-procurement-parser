@@ -168,17 +168,106 @@ def _save_json_file(path_json, payload):
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
-def parse_eis_by_notice_number(notice_number, path_json=None, headers=None, raise_on_error=False):
+def _find_section_info(title_tag):
+    """Find the .section__info element belonging strictly to title_tag, never crossing to a neighbor section."""
+    if title_tag is None:
+        return None
+
+    for sibling in title_tag.next_siblings:
+        if not getattr(sibling, "name", None):
+            continue
+        classes = sibling.get("class") or []
+        if "section__title" in classes:
+            return None
+        if "section__info" in classes:
+            return sibling
+        nested_title = sibling.find(class_="section__title")
+        if nested_title is not None:
+            return None
+        nested_info = sibling.find(class_="section__info")
+        if nested_info is not None:
+            return nested_info
+
+    parent = title_tag.parent
+    if parent is not None and parent.name not in ("body", "html", "[document]"):
+        titles_in_parent = parent.find_all(class_="section__title")
+        if len(titles_in_parent) == 1:
+            return parent.find("span", class_="section__info") or parent.find(class_="section__info")
+
+    return None
+
+
+def _normalize_compare_contract_num(value):
+    return re.sub(r"[\s№#]+", "", str(value or "")).casefold()
+
+
+def parse_eis_by_notice_number(
+    notice_number,
+    path_json=None,
+    headers=None,
+    raise_on_error=False,
+    expected_contract_number=None,
+    expected_registry_number=None,
+):
     """
-    Ищет карточку контракта по номеру извещения/закупки и парсит первую найденную карточку.
+    Ищет карточку контракта по номеру извещения/закупки.
+    При нескольких карточках сверяет номер контракта / реестровой записи и фиксирует предупреждение при неоднозначности.
     """
     contract_urls = find_contract_urls_by_notice_number(notice_number, headers=headers)
-    return parse_eis_page(
-        contract_urls[0],
-        path_json=path_json,
-        headers=headers,
-        raise_on_error=raise_on_error,
+    if len(contract_urls) == 1:
+        return parse_eis_page(
+            contract_urls[0],
+            path_json=path_json,
+            headers=headers,
+            raise_on_error=raise_on_error,
+        )
+
+    norm_expected_reg = re.sub(r"\D", "", str(expected_registry_number or ""))
+    if norm_expected_reg:
+        for url in contract_urls:
+            if norm_expected_reg in url:
+                return parse_eis_page(
+                    url,
+                    path_json=path_json,
+                    headers=headers,
+                    raise_on_error=raise_on_error,
+                )
+
+    norm_expected_num = _normalize_compare_contract_num(expected_contract_number)
+    parsed_candidates = []
+    matched_candidates = []
+    for url in contract_urls:
+        candidate = parse_eis_page(
+            url,
+            path_json=None,
+            headers=headers,
+            raise_on_error=raise_on_error,
+        )
+        parsed_candidates.append(candidate)
+        eis_block = candidate.get("eis", {})
+        cand_reg = re.sub(r"\D", "", str(eis_block.get("Номер реестровой записи контракта") or ""))
+        cand_num = _normalize_compare_contract_num(eis_block.get("Номер контракта"))
+        if norm_expected_reg and cand_reg == norm_expected_reg:
+            matched_candidates.append(candidate)
+        elif norm_expected_num and cand_num and cand_num == norm_expected_num:
+            matched_candidates.append(candidate)
+
+    if len(matched_candidates) == 1:
+        chosen = matched_candidates[0]
+        _save_json_file(path_json, chosen)
+        return chosen
+
+    chosen = parsed_candidates[0]
+    registry_list = [
+        str(c.get("eis", {}).get("Номер реестровой записи контракта") or c.get("eis", {}).get("URL страницы") or "")
+        for c in parsed_candidates
+    ]
+    chosen["_eis_warning"] = (
+        f"в ЕИС найдено несколько карточек контракта ({len(contract_urls)}: {', '.join(registry_list)}); "
+        "не удалось однозначно сопоставить с договором, выбрана первая по дате обновления — проверь вручную"
     )
+    _save_json_file(path_json, chosen)
+    return chosen
 
 # Основная функция для парсинга страницы
 def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
@@ -236,7 +325,7 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
 
         date_conclusion_value = "Не найдено"
         if date_conclusion:
-            date_conclusion_info = date_conclusion.find_next('span', class_='section__info')
+            date_conclusion_info = _find_section_info(date_conclusion)
             if date_conclusion_info:
                 date_conclusion_value = date_conclusion_info.text.strip()
 
@@ -247,7 +336,7 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
         
         price_value = "Не найдено"
         if price:
-            price_info = price.find_next('span', class_='section__info')
+            price_info = _find_section_info(price)
             if price_info:
                 # Получаем текст и очищаем
                 raw_price = price_info.text.strip()
@@ -260,7 +349,7 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
         
         date_end_value = "Не найдено"
         if date_end:
-            date_end_info = date_end.find_next('span', class_='section__info')
+            date_end_info = _find_section_info(date_end)
             if date_end_info:
                 date_end_value = date_end_info.text.strip()
 
@@ -271,7 +360,7 @@ def parse_eis_page(url, path_json=None, headers=None, raise_on_error=False):
         
         contract_number_value = None
         if contract_number:
-            contract_info = contract_number.find_next('span', class_='section__info')
+            contract_info = _find_section_info(contract_number)
             if contract_info:
                 cleaned_contract_number = contract_info.text.strip()
                 if cleaned_contract_number and cleaned_contract_number.casefold() != "не найдено":

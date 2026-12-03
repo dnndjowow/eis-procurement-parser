@@ -103,6 +103,12 @@ def parse_all_dates(value):
         if parsed is not None:
             dated_matches.append((match.start(), parsed))
 
+    for match in re.finditer(r"(\d{4})-(\d{2})-(\d{2})", text):
+        year, month, day = map(int, match.groups())
+        parsed = _safe_date(year, month, day)
+        if parsed is not None:
+            dated_matches.append((match.start(), parsed))
+
     russian_date_pattern = (
         r"[«\"]?(\d{1,2})[»\"]?\s+"
         r"(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)"

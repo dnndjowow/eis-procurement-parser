@@ -30,6 +30,7 @@ STAGE_AMOUNT_TOLERANCE = 0.005
 EXECUTION_FONT_SIZE = 11
 MISSING_CONTRACT_MARKERS = {"не найдено"}
 _FALLBACK_CONTRACT_ROWS: WeakKeyDictionary = WeakKeyDictionary()
+_ROW_IDENTITY_OWNER: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def normalize_contract_identifier(value):
@@ -143,7 +144,6 @@ def get_execution_contract_price(data):
 
 def apply_eis_price_to_execution_rows(rows, execution_contract_price, unit_price, data):
     eis_price = get_number_value(data, "Цена контракта ЕИС")
-    unit_price = get_number_value({"unit_price": unit_price}, "unit_price")
 
     if eis_price is None or execution_contract_price is None or not rows:
         return
@@ -169,12 +169,9 @@ def apply_eis_price_to_execution_rows(rows, execution_contract_price, unit_price
         )
         return
 
-    if unit_price is None or unit_price <= 0:
-        return
-
-    quantity = normalize_number_for_excel(round(execution_contract_price / unit_price, 4))
-    rows[0]["Кол-во товара"] = quantity
-    rows[0]["Сумма ГК/этапа к оплате, руб."] = calculate_stage_amount(quantity, unit_price)
+    # When EIS and Word prices diverge by >= 1%, preserve the physical quantity from the contract
+    # instead of silently mutating it; build_stage_amount_warnings will surface both prices explicitly.
+    return
 
 
 def calculate_stage_amount(quantity, unit_price):
@@ -220,6 +217,20 @@ def build_stage_amount_warnings(rows, data):
             continue
 
         amounts.append(amount)
+
+    eis_price = get_number_value(data, "Цена контракта ЕИС")
+    word_price = get_number_value(data, "Цена контракта")
+    if (
+        eis_price is not None
+        and word_price is not None
+        and word_price > 0
+        and abs(eis_price - word_price) / word_price >= SMALL_EIS_PRICE_DIFF_RATIO
+    ):
+        warnings.append(
+            "Исп по мес: цена ЕИС "
+            f"{format_number(eis_price)} расходится с ценой Word {format_number(word_price)}; "
+            "количество из контракта сохранено без пересчёта"
+        )
 
     contract_price = get_execution_contract_price(data)
     if contract_price is None or len(amounts) != len(rows):
@@ -286,12 +297,14 @@ def find_execution_target_rows(
     contract_number,
     rows_count,
     fallback_identifier=None,
+    supplier=None,
 ):
     existing_rows = find_existing_contract_rows(
         sheet,
         columns,
         contract_number,
         fallback_identifier=fallback_identifier,
+        supplier=supplier,
     )
     target_rows = []
     start_row = max(existing_rows) + 1 if existing_rows else 2
@@ -311,29 +324,55 @@ def find_execution_target_rows(
     return target_rows, existing_rows
 
 
-def find_existing_contract_rows(sheet, columns, contract_number, fallback_identifier=None):
+def _normalize_supplier_compare(value):
+    return " ".join(str(value or "").strip().casefold().split())
+
+
+def find_existing_contract_rows(
+    sheet,
+    columns,
+    contract_number,
+    fallback_identifier=None,
+    supplier=None,
+):
     if "Номер контракта" not in columns:
         return []
 
     column = columns["Номер контракта"]
+    supplier_column = columns.get("Поставщик")
     normalized_contract = normalize_contract_identifier(contract_number)
+    normalized_fallback = normalize_contract_identifier(fallback_identifier)
+    normalized_supplier = _normalize_supplier_compare(supplier)
+    row_owners = _ROW_IDENTITY_OWNER.get(sheet, {})
+
+    # 1. Exact identity match (registry / notice ID) takes highest priority even when contract_number collides.
+    if normalized_fallback:
+        saved_rows = _FALLBACK_CONTRACT_ROWS.get(sheet, {}).get(normalized_fallback, [])
+        valid_saved = [
+            row
+            for row in saved_rows
+            if 2 <= row <= sheet.max_row
+            and row_owners.get(row) == normalized_fallback
+        ]
+        if valid_saved:
+            return valid_saved
+
+    # 2. Match by contract number, excluding rows explicitly owned by another registry/notice ID or different supplier.
     if normalized_contract:
         rows = []
         for row in range(2, sheet.max_row + 1):
             current_value = normalize_contract_identifier(sheet[f"{column}{row}"].value)
-            if current_value == normalized_contract:
-                rows.append(row)
+            if current_value != normalized_contract:
+                continue
+            existing_owner = row_owners.get(row)
+            if normalized_fallback and existing_owner and existing_owner != normalized_fallback:
+                continue
+            if normalized_supplier and supplier_column:
+                existing_supplier = _normalize_supplier_compare(sheet[f"{supplier_column}{row}"].value)
+                if existing_supplier and existing_supplier != normalized_supplier:
+                    continue
+            rows.append(row)
         return rows
-
-    normalized_fallback = normalize_contract_identifier(fallback_identifier)
-    if normalized_fallback:
-        saved_rows = _FALLBACK_CONTRACT_ROWS.get(sheet, {}).get(normalized_fallback, [])
-        return [
-            row
-            for row in saved_rows
-            if 2 <= row <= sheet.max_row
-            and normalize_contract_identifier(sheet[f"{column}{row}"].value) is None
-        ]
 
     return []
 
@@ -469,15 +508,14 @@ def write_execution_by_month(
 
     warnings.extend(build_stage_amount_warnings(rows, data))
     contract_number = normalize_contract_identifier(data.get("Номер контракта"))
-    fallback_identifier = (
-        None if contract_number else get_fallback_contract_identifier(data, notice_number)
-    )
+    fallback_identifier = get_fallback_contract_identifier(data, notice_number)
     target_rows, existing_rows = find_execution_target_rows(
         execution_sheet,
         columns,
         contract_number,
         len(rows),
         fallback_identifier=fallback_identifier,
+        supplier=data.get("Поставщик"),
     )
 
     changed = False
@@ -526,7 +564,13 @@ def write_execution_by_month(
                 apply_changes,
             ) or changed
 
-    if apply_changes and contract_number is None and fallback_identifier:
+    if apply_changes and fallback_identifier:
         _FALLBACK_CONTRACT_ROWS.setdefault(execution_sheet, {})[fallback_identifier] = list(target_rows)
+        owners = _ROW_IDENTITY_OWNER.setdefault(execution_sheet, {})
+        for extra_row in extra_rows:
+            if owners.get(extra_row) == fallback_identifier:
+                owners.pop(extra_row, None)
+        for target_row in target_rows:
+            owners[target_row] = fallback_identifier
 
     return ExecutionMonthlyResult(changed, changes, warnings, len(rows))

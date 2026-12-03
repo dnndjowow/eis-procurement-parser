@@ -148,6 +148,10 @@ MZ543_TITLE_PLACEHOLDER = (
 )
 
 
+def _has_act_number(text, number):
+    return bool(re.search(rf"(?<!\d){re.escape(number)}(?!\d)", text))
+
+
 def classify_mz543_program(npa_value, eis_url=None):
     raw_text = " ".join(str(npa_value or "").split())
     text = normalize_header(raw_text).replace("ё", "е")
@@ -156,17 +160,17 @@ def classify_mz543_program(npa_value, eis_url=None):
     )
     suffix = " ЗК" if is_zk else ""
 
-    if "545" in text:
+    if _has_act_number(text, "545"):
         return "545", f"ПП РФ №545{suffix}", is_zk
-    if "1416" in text:
+    if _has_act_number(text, "1416"):
         return "1416", f"ПП РФ №1416{suffix}", is_zk
-    if "1688" in text:
+    if _has_act_number(text, "1688"):
         return "916_1688", f"ПП РФ №1688{suffix}", is_zk
-    if "916" in text:
+    if _has_act_number(text, "916"):
         return "916_1688", f"ПП РФ №916{suffix}", is_zk
-    if "1512" in text and "вич" in text:
+    if _has_act_number(text, "1512") and re.search(r"\bвич\b", text):
         return "1512_vich", f"ПП РФ №1512 ВИЧ, гепатит В,С{suffix}", is_zk
-    if "1512" in text and "туб" in text:
+    if _has_act_number(text, "1512") and re.search(r"\bтуб\b", text):
         return "1512_tub", f"ПП РФ №1512 ТУБ{suffix}", is_zk
     if "фку" in text:
         return "fku", "ФКУ", is_zk

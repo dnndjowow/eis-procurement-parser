@@ -375,8 +375,14 @@ def build_price_calculation_values(sheet, data, row):
         if stage_v_column:
             stage_end = stage_v_column
 
+    overflow_qty = get_number_value(data, "_stage_overflow_quantity")
+    if overflow_qty is not None and overflow_qty > 0:
+        ap_formula = f"=SUM(AQ{row}:{stage_end}{row})+{format_formula_number(overflow_qty)}"
+    else:
+        ap_formula = f"=SUM(AQ{row}:{stage_end}{row})"
+
     values = {
-        "AP": f"=SUM(AQ{row}:{stage_end}{row})",
+        "AP": ap_formula,
         "AM": f"=AG{row}/AP{row}",
     }
     if get_number_value(data, "Цена за ед. по ГК") is None:
@@ -503,6 +509,35 @@ def get_compare_cell_value(cell, values_sheet=None):
 
 
 CELL_REF_PATTERN = re.compile(r"(?<![A-Za-z0-9_!])\$?([A-Z]{1,3})\$?(\d+)(?![A-Za-z0-9_(:])")
+CELL_RANGE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_!])\$?([A-Z]{1,3})\$?(\d+):\$?([A-Z]{1,3})\$?(\d+)(?![A-Za-z0-9_])"
+)
+
+
+def _iter_formula_dependency_coords(formula):
+    seen_coords = set()
+
+    for c1, r1, c2, r2 in CELL_RANGE_PATTERN.findall(formula):
+        try:
+            min_col, min_row, max_col, max_row = range_boundaries(f"{c1}{r1}:{c2}{r2}")
+        except ValueError:
+            continue
+        # Guard against huge whole-column ranges
+        if (max_row - min_row + 1) * (max_col - min_col + 1) > 1000:
+            continue
+        for row_idx in range(min_row, max_row + 1):
+            for col_idx in range(min_col, max_col + 1):
+                coord = f"{get_column_letter(col_idx)}{row_idx}"
+                if coord not in seen_coords:
+                    seen_coords.add(coord)
+                    yield coord
+
+    without_ranges = CELL_RANGE_PATTERN.sub(" ", formula)
+    for col_letters, row_digits in CELL_REF_PATTERN.findall(without_ranges):
+        coord = f"{col_letters}{row_digits}"
+        if coord not in seen_coords:
+            seen_coords.add(coord)
+            yield coord
 
 
 def _cell_values_differ(live_value, cached_value):
@@ -530,8 +565,7 @@ def formula_inputs_changed(cell, values_sheet=None, seen=None):
     seen.add(cell.coordinate)
 
     sheet = cell.parent
-    for col_letters, row_digits in CELL_REF_PATTERN.findall(formula):
-        coord = f"{col_letters}{row_digits}"
+    for coord in _iter_formula_dependency_coords(formula):
         ref_cell = sheet[coord]
         if isinstance(ref_cell.value, str) and ref_cell.value.startswith("="):
             if formula_inputs_changed(ref_cell, values_sheet, seen):
@@ -560,11 +594,33 @@ def calculate_cell_formula(cell, values_sheet=None, seen=None):
     if sum_value is not None:
         return sum_value
 
+    # Support composite formulas containing SUM(...) like =SUM(AQ2:AU2)+1
+    sum_expr = re.sub(
+        r"SUM\(([A-Z]{1,3}\d+:[A-Z]{1,3}\d+)\)",
+        lambda m: _replace_sum_subexpr(m.group(1), cell.parent, values_sheet, seen),
+        formula,
+        flags=re.IGNORECASE,
+    )
+    if sum_expr != formula and "__MISSING__" not in sum_expr:
+        ref_value = calculate_cell_ref_formula(sum_expr, cell.parent, values_sheet, seen)
+        if ref_value is not None:
+            return ref_value
+        simple_val = calculate_simple_formula(sum_expr)
+        if simple_val is not None:
+            return simple_val
+
     ref_value = calculate_cell_ref_formula(formula, cell.parent, values_sheet, seen)
     if ref_value is not None:
         return ref_value
 
     return calculate_simple_formula(formula)
+
+
+def _replace_sum_subexpr(cell_range, sheet, values_sheet, seen):
+    val = calculate_sum_formula(f"=SUM({cell_range})", sheet, values_sheet, seen)
+    if val is None:
+        return "__MISSING__"
+    return repr(float(val))
 
 
 def calculate_cell_ref_formula(formula, sheet, values_sheet=None, seen=None):
@@ -938,6 +994,9 @@ def write_data_to_row(
 
             old_value = get_compare_cell_value(cell, values_sheet)
             new_value = normalize_public_write_value(field_key, raw_new_value)
+            # Never erase an already populated cell when a source field is missing (None).
+            if new_value is None and old_value not in (None, ""):
+                continue
             needs_numeric_type_fix = (
                 field_key in NUMERIC_PUBLIC_FIELDS
                 and isinstance(new_value, (int, float))

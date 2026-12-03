@@ -282,13 +282,13 @@ def parse_spec_number(value: str):
     # Handle spaces accidentally placed right after decimal comma/dot, e.g. "7 209, 06724989775"
     text = re.sub(r"([,.])\s+(?=\d)", r"\1", text)
     match = re.search(
-        r"\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}(?:,\d+)?|\d{1,3}(?:,\d{3})+\.\d+|\d[\d\s\u202f]*(?:[,.]\d+)?",
+        r"\d{1,3}(?:\.\d{3})+,\d+|[1-9]\d{0,2}(?:\.\d{3}){2,}(?:,\d+)?|\d{1,3}(?:,\d{3})+\.\d+|\d[\d\s\u202f]*(?:[,.]\d+)?",
         text,
     )
     if not match:
         return None
     raw = match.group(0).replace(" ", "").replace("\u202f", "")
-    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?", raw):
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", raw) or re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3}){2,}", raw):
         raw = raw.replace(".", "").replace(",", ".")
     elif re.fullmatch(r"\d{1,3}(?:,\d{3})+\.\d+", raw):
         raw = raw.replace(",", "")

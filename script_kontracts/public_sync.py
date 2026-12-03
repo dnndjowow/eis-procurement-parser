@@ -1,6 +1,7 @@
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 
 from openpyxl import load_workbook
 from openpyxl.formula.translate import Translator
@@ -116,6 +117,19 @@ def find_children_adult_total_columns(sheet, header_row=HEADER_ROW):
     return bold_columns
 
 
+EXTERNAL_SHEET_REF_PATTERN = re.compile(
+    r"(?:'([^']+)'|([A-Za-zА-Яа-яЁё0-9_]+))!"
+)
+
+
+def _formula_references_missing_sheet(formula, available_sheets):
+    for quoted_name, plain_name in EXTERNAL_SHEET_REF_PATTERN.findall(formula):
+        sheet_name = (quoted_name or plain_name).strip()
+        if sheet_name and sheet_name not in available_sheets:
+            return True
+    return False
+
+
 def copy_selected_rows_sheet(
     source_sheet,
     target_workbook,
@@ -124,6 +138,7 @@ def copy_selected_rows_sheet(
     target_index=None,
     last_column=None,
     highlight_rows=False,
+    source_values_sheet=None,
 ):
     if target_sheet_name in target_workbook.sheetnames:
         if target_index is None:
@@ -150,6 +165,8 @@ def copy_selected_rows_sheet(
     last_table_col = find_last_header_column(source_sheet, HEADER_ROW)
     bold_total_columns = find_children_adult_total_columns(source_sheet, HEADER_ROW)
 
+    available_sheets = set(target_workbook.sheetnames) | {target_sheet_name}
+
     for target_row, source_row in enumerate(selected_rows, start=1):
         if source_row in source_sheet.row_dimensions:
             copy_dimension_attrs(
@@ -163,12 +180,18 @@ def copy_selected_rows_sheet(
             source_cell = source_sheet.cell(source_row, col_index)
             value = source_cell.value
             if source_row > HEADER_ROW and isinstance(value, str) and value.startswith("="):
-                value = translate_row_formula(
-                    value,
-                    get_column_letter(col_index),
-                    source_row,
-                    target_row,
-                )
+                if _formula_references_missing_sheet(value, available_sheets):
+                    if source_values_sheet is not None:
+                        value = source_values_sheet.cell(source_row, col_index).value
+                    else:
+                        value = None
+                else:
+                    value = translate_row_formula(
+                        value,
+                        get_column_letter(col_index),
+                        source_row,
+                        target_row,
+                    )
 
             target_cell = target_sheet.cell(row=target_row, column=col_index, value=value)
             copy_cell_attributes(source_cell, target_cell)

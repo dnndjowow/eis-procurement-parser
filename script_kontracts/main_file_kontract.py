@@ -475,6 +475,24 @@ def build_year_publication_data(data, target_year, include_undated=True):
         year_data[f"Срок поставки по {output_suffix}"] = source_stage["delivery_date"]
         year_data[f"Срок предоставления документов по {output_suffix}"] = source_stage["document_date"]
 
+    if len(selected_stages) > len(STAGE_NAMES):
+        overflow_stages = selected_stages[len(STAGE_NAMES):]
+        overflow_quantity = sum(
+            stage["quantity"]
+            for stage in overflow_stages
+            if stage["quantity"] is not None
+        )
+        if overflow_quantity:
+            year_data["_stage_overflow_quantity"] = normalize_number_for_excel(overflow_quantity)
+        overflow_details = ", ".join(
+            f"{stage['stage']} этап: {normalize_number_for_excel(stage['quantity'])}"
+            for stage in overflow_stages
+        )
+        year_data["_stage_overflow_warning"] = (
+            f"для {target_year} год найдено {len(selected_stages)} этапов (в шаблоне помещается {len(STAGE_NAMES)}); "
+            f"избыточные этапы ({overflow_details}) учтены в итоговой формуле AP — проверь разбивку вручную"
+        )
+
     if target_total_quantity:
         year_data["Общее количество товара"] = normalize_number_for_excel(target_total_quantity)
         apply_year_price_scope(year_data, data, original_total_quantity, target_total_quantity)
@@ -580,12 +598,21 @@ def process_notice(
     spec_warnings = []
     if data.get("_spec_unit_price_warning"):
         spec_warnings.append(data["_spec_unit_price_warning"])
+    for extra_warn in data.get("_delivery_warnings", []):
+        if extra_warn not in spec_warnings:
+            spec_warnings.append(extra_warn)
+    if eis_data.get("_eis_warning"):
+        spec_warnings.append(eis_data["_eis_warning"])
 
     suspicious_warnings = missing_warnings + fas_result.warnings + spec_warnings + check_suspicious_data(data)
     for warning in fas_result.warnings + spec_warnings + check_suspicious_data(data):
         print(f'WARN {notice_number}: {warning}')
 
     publication_targets, target_warnings = select_publication_targets(data, targets)
+    for _, year_data in publication_targets:
+        overflow_warn = year_data.get("_stage_overflow_warning")
+        if overflow_warn and overflow_warn not in target_warnings:
+            target_warnings.append(overflow_warn)
     if not publication_targets:
         for warning in target_warnings:
             print(f'WARN {notice_number}: {warning}')
@@ -937,6 +964,11 @@ def run_main(
                 rows_for_sheet,
                 target_index=sheet_insert_index,
                 highlight_rows=True,
+                source_values_sheet=(
+                    source_values_wb[source_sheet.title]
+                    if source_sheet.title in source_values_wb.sheetnames
+                    else None
+                ),
             )
             sheet_insert_index += 1
 
@@ -1069,10 +1101,14 @@ def validate_output_directory(input_dir, output_dir, source_excel_path=None):
         protected_paths.append(Path(source_excel_path).resolve())
 
     for protected in protected_paths:
-        if output_resolved == protected or output_resolved in protected.parents:
+        if (
+            output_resolved == protected
+            or output_resolved in protected.parents
+            or protected in output_resolved.parents
+        ):
             raise ValueError(
-                f"выходная папка ({output_resolved}) совпадает со входной ({protected}) "
-                "или содержит её; очистка отменена для сохранности исходных файлов"
+                f"выходная папка ({output_resolved}) пересекается со входной ({protected}); "
+                "очистка отменена для сохранности исходных файлов"
             )
 
 

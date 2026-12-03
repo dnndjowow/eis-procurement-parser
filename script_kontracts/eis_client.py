@@ -9,9 +9,36 @@ from settings import EIS_RETRY_ATTEMPTS, EIS_RETRY_DELAY_SECONDS
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
+CORE_EIS_CARD_FIELDS = (
+    "Номер реестровой записи контракта",
+    "Дата заключения контракта",
+    "Цена контракта",
+    "Дата окончания исполнения контракта",
+    "Номер контракта",
+    "Поставщик",
+    "ИНН",
+)
+
+
+def _is_present_eis_value(value):
+    if value is None:
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    if text.startswith("Ошибка") or text.casefold() == "не найдено":
+        return False
+    return True
+
+
 def has_eis_error(eis_data):
-    values = eis_data.get("eis", {}).values()
-    return any(str(value).startswith("Ошибка") for value in values)
+    eis_block = eis_data.get("eis", {})
+    values = eis_block.values()
+    if any(str(value).startswith("Ошибка") for value in values):
+        return True
+    if not any(_is_present_eis_value(eis_block.get(field)) for field in CORE_EIS_CARD_FIELDS):
+        return True
+    return False
 
 
 def is_retryable_eis_error(error):
@@ -28,16 +55,26 @@ def is_retryable_eis_error(error):
     return False
 
 
-def fetch_eis_data(notice_number, attempts=EIS_RETRY_ATTEMPTS):
+def fetch_eis_data(
+    notice_number,
+    attempts=EIS_RETRY_ATTEMPTS,
+    expected_contract_number=None,
+    expected_registry_number=None,
+):
     last_error = None
 
     for attempt in range(1, attempts + 1):
         try:
-            eis_data = parse_eis_by_notice_number(notice_number, raise_on_error=True)
+            kwargs = {"raise_on_error": True}
+            if expected_contract_number:
+                kwargs["expected_contract_number"] = expected_contract_number
+            if expected_registry_number:
+                kwargs["expected_registry_number"] = expected_registry_number
+            eis_data = parse_eis_by_notice_number(notice_number, **kwargs)
             if not has_eis_error(eis_data):
                 return eis_data
 
-            last_error = RuntimeError('данные ЕИС не получены')
+            last_error = RuntimeError('карточка ЕИС не содержит реквизитов контракта (возможны техработы)')
         except Exception as e:
             last_error = e
             if not is_retryable_eis_error(e):

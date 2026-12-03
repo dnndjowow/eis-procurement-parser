@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import date
 import os
 from pathlib import Path
+import re
 import tempfile
 
 from openpyxl import load_workbook
@@ -47,20 +48,29 @@ def normalize_header(value):
     return " ".join(str(value or "").replace("\n", " ").split()).lower().replace("ё", "е")
 
 
+def _has_act_number(text, number):
+    return bool(re.search(rf"(?<!\d){re.escape(number)}(?!\d)", text))
+
+
 def classify_npa(value):
     text = normalize_header(value)
     if not text:
         return None
 
-    if "1416" in text:
+    if _has_act_number(text, "1416"):
         return "1416"
-    if "1512" in text and "вич" in text:
-        return "1512 вич"
-    if "1512" in text and "туб" in text:
-        return "1512 туб"
-    if "545" in text:
+    if _has_act_number(text, "1512"):
+        has_vich = bool(re.search(r"\bвич\b", text))
+        has_tub = bool(re.search(r"\bтуб\b", text))
+        if has_vich and not has_tub:
+            return "1512 вич"
+        if has_tub and not has_vich:
+            return "1512 туб"
+        if has_vich:
+            return "1512 вич"
+    if _has_act_number(text, "545"):
         return "545"
-    if "916" in text or "1688" in text:
+    if _has_act_number(text, "916") or _has_act_number(text, "1688"):
         return "916 и 1688"
 
     return None
@@ -304,10 +314,11 @@ def extract_sheet_rows(values_sheet, styles_sheet, mapping, core_indices):
             row_values.append(value)
             row_cells.append((target_col, value, style_cell))
 
+        uncached_formulas += row_uncached
+
         if not is_meaningful_row(row_values, core_indices):
             continue
 
-        uncached_formulas += row_uncached
         extracted_rows.append((row_index, row_values, row_cells))
 
     return extracted_rows, uncached_formulas

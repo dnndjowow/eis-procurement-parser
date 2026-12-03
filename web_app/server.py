@@ -62,6 +62,7 @@ class JobRecord:
     created_at: str = ""
     started_at: str = ""
     finished_at: str = ""
+    finished_ts: float | None = None
     input_dir: Path = field(default_factory=Path)
     output_dir: Path = field(default_factory=Path)
     input_files: list[str] = field(default_factory=list)
@@ -332,11 +333,28 @@ class JobManager:
         cutoff = time.time() - max_age_hours * 3600
         if not self.runs_dir.exists():
             return
+
+        active_statuses = {"queued", "running", "cancelling"}
+        with self._lock:
+            active_dirs = set()
+            finished_ts_by_dir = {}
+            for job in self._jobs.values():
+                dir_name = job.input_dir.parent.name
+                if job.status in active_statuses:
+                    active_dirs.add(dir_name)
+                elif job.finished_ts is not None:
+                    finished_ts_by_dir[dir_name] = job.finished_ts
+
         for item in self.runs_dir.iterdir():
             if item.name == ".gitkeep" or not item.is_dir():
                 continue
+            if item.name in active_dirs:
+                continue
             try:
-                if item.stat().st_mtime < cutoff:
+                ref_ts = finished_ts_by_dir.get(item.name)
+                if ref_ts is None:
+                    ref_ts = item.stat().st_mtime
+                if ref_ts < cutoff:
                     shutil.rmtree(item, ignore_errors=True)
             except OSError:
                 continue
@@ -440,6 +458,7 @@ class JobManager:
             if job.status == "queued":
                 job.status = "cancelled"
                 job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+                job.finished_ts = time.time()
                 job.excel_path = None
                 job.report_path = None
                 job.logs.append("INFO: Задача отменена до запуска — временные файлы удалены (откат выполнен).")
@@ -482,6 +501,7 @@ class JobManager:
             job.error_message = ""
             job.status = "cancelled"
             job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            job.finished_ts = time.time()
             self._prune_history_locked()
             job.logs.append("INFO: Обработка отменена. Все созданные временные файлы удалены (откат выполнен).")
 
@@ -620,28 +640,45 @@ class JobManager:
                 if not p.name.startswith("~$")
             )
             txt_files = sorted(job.output_dir.glob("*.txt"))
+            rollback_needed = False
             with self._lock:
-                job.excel_path = excel_files[-1] if excel_files else None
-                job.report_path = txt_files[-1] if txt_files else None
-                job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-                if exit_code != 0 or (job.excel_path is None and job.errors):
-                    job.status = "error"
-                    job.error_message = job.errors[0] if job.errors else f"Процесс завершился с кодом {exit_code}"
+                if job.cancel_requested:
+                    rollback_needed = True
                 else:
-                    job.status = "done"
-                self._prune_history_locked()
+                    job.excel_path = excel_files[-1] if excel_files else None
+                    job.report_path = txt_files[-1] if txt_files else None
+                    job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+                    job.finished_ts = time.time()
+                    if exit_code != 0 or (job.excel_path is None and job.errors):
+                        job.status = "error"
+                        job.error_message = job.errors[0] if job.errors else f"Процесс завершился с кодом {exit_code}"
+                    else:
+                        job.status = "done"
+                    self._prune_history_locked()
+            if rollback_needed:
+                self._rollback_job_artifacts(job)
+                return
         except Exception as exc:
+            rollback_needed = False
             with self._lock:
-                was_cancelled = job.cancel_requested
-            if was_cancelled:
+                if job.cancel_requested:
+                    rollback_needed = True
+            if rollback_needed:
                 self._rollback_job_artifacts(job)
                 return
             self._append_log(job, f"ERR: {exc}")
             with self._lock:
-                job.status = "error"
-                job.error_message = str(exc)
-                job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-                self._prune_history_locked()
+                if job.cancel_requested:
+                    rollback_needed = True
+                else:
+                    job.status = "error"
+                    job.error_message = str(exc)
+                    job.finished_at = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+                    job.finished_ts = time.time()
+                    self._prune_history_locked()
+            if rollback_needed:
+                self._rollback_job_artifacts(job)
+                return
         finally:
             with self._lock:
                 if self._active_job_id == job_id:
@@ -714,7 +751,15 @@ def build_handler(job_manager, static_dir=STATIC_DIR):
                 return self._send_file(candidate)
 
             if path == "/api/health":
-                return self._send_json({"status": "ok", "app": "eis-parser", "host": get_local_ip()})
+                bind_host = getattr(self.server, "bind_host", None) or self.server.server_address[0]
+                return self._send_json(
+                    {
+                        "status": "ok",
+                        "app": "eis-parser",
+                        "host": get_local_ip(),
+                        "bind_host": bind_host,
+                    }
+                )
 
             if path == "/api/jobs":
                 return self._send_json({"jobs": job_manager.list_jobs()})
@@ -802,6 +847,7 @@ def create_server(host="0.0.0.0", port=8000, runs_dir=RUNS_DIR, runner=None):
     handler = build_handler(job_manager)
     httpd = LocalThreadingHTTPServer((host, port), handler)
     httpd.job_manager = job_manager
+    httpd.bind_host = host
     return httpd
 
 
@@ -817,7 +863,11 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def _is_our_server_running(port, timeout=1.0):
+def _is_loopback_host(host):
+    return str(host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+def _probe_our_server(port, timeout=1.0):
     import http.client
 
     conn = None
@@ -827,11 +877,13 @@ def _is_our_server_running(port, timeout=1.0):
         resp = conn.getresponse()
         body = resp.read()
         if resp.status != 200:
-            return False
+            return None
         payload = json.loads(body.decode("utf-8", errors="replace"))
-        return payload.get("status") == "ok" and payload.get("app") == "eis-parser"
+        if payload.get("status") == "ok" and payload.get("app") == "eis-parser":
+            return payload
+        return None
     except Exception:
-        return False
+        return None
     finally:
         if conn is not None:
             try:
@@ -840,20 +892,39 @@ def _is_our_server_running(port, timeout=1.0):
                 pass
 
 
+def _is_our_server_running(port, timeout=1.0, required_host=None):
+    payload = _probe_our_server(port, timeout=timeout)
+    if payload is None:
+        return False
+    if required_host is not None and not _is_loopback_host(required_host):
+        running_bind_host = payload.get("bind_host")
+        if running_bind_host and _is_loopback_host(running_bind_host):
+            return False
+    return True
+
+
 def bind_server_with_fallback(host="0.0.0.0", port=8000, runs_dir=RUNS_DIR, runner=None, max_tries=20):
-    """Bind server on port; if already running our app, report it; else try next free port."""
-    if port > 0 and _is_our_server_running(port):
+    """Bind server on port; reuse existing app only if its bind scope satisfies host, else pick next free port."""
+    if port > 0 and _is_our_server_running(port, required_host=host):
         return None, port, True
 
+    # If a local-only instance of our app already occupies this port and caller wants LAN (0.0.0.0),
+    # skip straight to the next free port so we don't collide or shadow the local listener.
+    start_port = port
+    if port > 0 and not _is_loopback_host(host):
+        existing = _probe_our_server(port)
+        if existing is not None and _is_loopback_host(existing.get("bind_host")):
+            start_port = port + 1
+
     try:
-        httpd = create_server(host=host, port=port, runs_dir=runs_dir, runner=runner)
+        httpd = create_server(host=host, port=start_port, runs_dir=runs_dir, runner=runner)
         return httpd, httpd.server_address[1], False
     except OSError as first_exc:
-        if port > 0 and _is_our_server_running(port):
+        if port > 0 and _is_our_server_running(port, required_host=host):
             return None, port, True
         if port == 0:
             raise
-        for candidate in range(port + 1, port + max_tries + 1):
+        for candidate in range(start_port + 1, port + max_tries + 1):
             try:
                 httpd = create_server(host=host, port=candidate, runs_dir=runs_dir, runner=runner)
                 return httpd, httpd.server_address[1], False

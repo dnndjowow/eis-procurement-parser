@@ -193,59 +193,65 @@ def normalize_drug_name(value):
     return text[:1].upper() + text[1:]
 
 
+ROMAN_STAGE_MAP = {
+    "i": "I", "1": "I",
+    "ii": "II", "2": "II",
+    "iii": "III", "3": "III",
+    "iv": "IV", "4": "IV",
+    "v": "V", "5": "V",
+    "vi": "VI", "6": "VI",
+    "vii": "VII", "7": "VII",
+    "viii": "VIII", "8": "VIII",
+    "ix": "IX", "9": "IX",
+    "x": "X", "10": "X",
+    "xi": "XI", "11": "XI",
+    "xii": "XII", "12": "XII",
+    "xiii": "XIII", "13": "XIII",
+    "xiv": "XIV", "14": "XIV",
+    "xv": "XV", "15": "XV",
+    "xvi": "XVI", "16": "XVI",
+    "xvii": "XVII", "17": "XVII",
+    "xviii": "XVIII", "18": "XVIII",
+    "xix": "XIX", "19": "XIX",
+    "xx": "XX", "20": "XX",
+}
+
+RUSSIAN_STAGE_PREFIXES = (
+    ("перв", "I"),
+    ("втор", "II"),
+    ("трет", "III"),
+    ("четвер", "IV"),
+    ("пят", "V"),
+    ("шест", "VI"),
+    ("седьм", "VII"),
+    ("восьм", "VIII"),
+    ("девят", "IX"),
+    ("десят", "X"),
+)
+
+
 def parse_stage(value):
     text = normalize_text(value).lower()
     exact_value = text.strip(" .)")
-    standalone_stages = {
-        "i": "I",
-        "1": "I",
-        "ii": "II",
-        "2": "II",
-        "iii": "III",
-        "3": "III",
-        "iv": "IV",
-        "4": "IV",
-        "v": "V",
-        "5": "V",
-        "vi": "VI",
-        "6": "VI",
-    }
-    if exact_value in standalone_stages:
-        return standalone_stages[exact_value]
+    if exact_value in ROMAN_STAGE_MAP:
+        return ROMAN_STAGE_MAP[exact_value]
 
     match = re.search(
-        r"\b(i{1,3}|iv|v|vi|1|2|3|4|5|6|перв\w*|втор\w*|трет\w*|четвер\w*|пят\w*|шест\w*)\s+этап",
+        r"\b("
+        r"x{1,2}|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|ix|viii|vii|vi|iv|v|i{1,3}"
+        r"|20|1[0-9]|[1-9]"
+        r"|перв\w*|втор\w*|трет\w*|четвер\w*|пят\w*|шест\w*|седьм\w*|восьм\w*|девят\w*|десят\w*"
+        r")\s+этап",
         text,
     )
     if not match:
         return None
 
     token = match.group(1)
-    mapping = {
-        "i": "I",
-        "1": "I",
-        "ii": "II",
-        "2": "II",
-        "iii": "III",
-        "3": "III",
-        "iv": "IV",
-        "4": "IV",
-        "v": "V",
-        "5": "V",
-        "vi": "VI",
-        "6": "VI",
-    }
-    if token in mapping:
-        return mapping[token]
+    if token in ROMAN_STAGE_MAP:
+        return ROMAN_STAGE_MAP[token]
 
-    for prefix, stage in (
-        ("перв", "I"),
-        ("втор", "II"),
-        ("трет", "III"),
-        ("четвер", "IV"),
-        ("пят", "V"),
-        ("шест", "VI"),
-    ):
+    for prefix, stage in RUSSIAN_STAGE_PREFIXES:
         if token.startswith(prefix):
             return stage
 
@@ -433,13 +439,32 @@ def parse_contract_unit_price(doc, tables=None):
         if not price_columns:
             continue
 
+        item_prices = []
         for row in rows[3:]:
+            row_label = " ".join(row).lower()
+            if row_label.startswith("итого") or row_label.startswith("всего"):
+                continue
+            row_price = None
             for column in price_columns:
                 if len(row) <= column:
                     continue
                 price = parse_number(row[column])
-                if price is not None:
-                    return price
+                if price is not None and price > 0:
+                    row_price = price
+                    break
+            if row_price is not None:
+                item_prices.append(row_price)
+
+        if not item_prices:
+            continue
+
+        distinct_prices = {round(float(p), 6) for p in item_prices}
+        if len(distinct_prices) == 1:
+            return item_prices[0]
+
+        # Multi-item specification with different unit prices has no single constant unit price;
+        # keep the Excel formula in AN instead of arbitrarily hardcoding the first row's price.
+        return None
 
     return None
 

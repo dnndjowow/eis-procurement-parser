@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-windows-portable-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows-portable:
     runs-on: windows-latest
@@ -22,6 +26,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Run unit test suite
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -p "test_*.py"
 
       - name: Build EIS-Parser-Windows.zip
         run: python scripts/build_windows_portable.py --output dist/EIS-Parser-Windows.zip
@@ -92,6 +101,19 @@ jobs:
 
           Собрано из коммита ``$($env:GITHUB_SHA.Substring(0, 7))``.
           "@
+
+          if ($tag -eq "portable-latest") {
+            # Verify this commit is still HEAD of main before overwriting the rolling release
+            git fetch origin main --depth=1
+            $remoteHead = (git rev-parse origin/main).Trim()
+            if ($remoteHead -ne $env:GITHUB_SHA) {
+              Write-Host "Skipping rolling release update: origin/main ($remoteHead) moved past $($env:GITHUB_SHA)"
+              exit 0
+            }
+            # Keep the portable-latest Git tag pointed at the exact commit SHA we just built
+            git tag -f $tag $env:GITHUB_SHA
+            git push origin "refs/tags/$tag" --force
+          }
 
           $exists = $false
           try {

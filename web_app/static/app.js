@@ -347,7 +347,28 @@
     }
     try {
       const resp = await fetch(`/api/jobs/${jobId}`, { cache: "no-store" });
-      if (!resp.ok) return;
+      if (jobId !== activeJobId) return;
+      if (resp.status === 404) {
+        cancelBtn.classList.add("hidden");
+        progressBar.className = "progress-bar error";
+        progressText.textContent = "Задача не найдена на сервере";
+        resultBanner.classList.remove("hidden");
+        resultBanner.classList.add("error");
+        resultBanner.classList.remove("warning", "cancelled");
+        resultBannerTitle.textContent = "Задача недоступна";
+        resultBannerSub.textContent =
+          "Сервер был перезапущен или задача удалена из истории. Запустите обработку повторно.";
+        downloadExcelBtn.classList.add("hidden");
+        downloadReportBtn.classList.add("hidden");
+        runBtn.disabled = !selectedFiles.length;
+        refreshHistory();
+        return;
+      }
+      if (!resp.ok) {
+        progressMeta.textContent = `Временная ошибка сервера (HTTP ${resp.status}) — повторяем запрос…`;
+        pollTimer = setTimeout(() => pollJob(jobId), 2000);
+        return;
+      }
       const job = await resp.json();
       if (job.id !== activeJobId) return;
       renderJob(job);
@@ -358,6 +379,7 @@
         refreshHistory();
       }
     } catch {
+      if (jobId !== activeJobId) return;
       pollTimer = setTimeout(() => pollJob(jobId), 2000);
     }
   }

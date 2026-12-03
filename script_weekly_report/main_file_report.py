@@ -29,10 +29,14 @@ def validate_output_directory(input_dir, output_dir, source_excel_path=None):
         protected_paths.append(Path(source_excel_path).resolve())
 
     for protected in protected_paths:
-        if output_resolved == protected or output_resolved in protected.parents:
+        if (
+            output_resolved == protected
+            or output_resolved in protected.parents
+            or protected in output_resolved.parents
+        ):
             raise ValueError(
-                f"выходная папка ({output_resolved}) совпадает со входной ({protected}) "
-                "или содержит её; очистка отменена для сохранности исходных файлов"
+                f"выходная папка ({output_resolved}) пересекается со входной ({protected}); "
+                "очистка отменена для сохранности исходных файлов"
             )
 
 

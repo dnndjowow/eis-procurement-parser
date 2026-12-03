@@ -23,7 +23,10 @@ def normalize_text(text: str) -> str:
 
 
 def clean_price_value(price_text: str) -> str:
-    return normalize_text(price_text).replace(' ', '')
+    cleaned = normalize_text(price_text).replace(' ', '').replace('\u202f', '')
+    if re.fullmatch(r'\d{1,3}(?:\.\d{3})+,\d{1,2}', cleaned):
+        cleaned = cleaned.replace('.', '')
+    return cleaned
 
 
 def price_to_float(price_text: str) -> float:

@@ -1,4 +1,9 @@
+import atexit
+import hashlib
 import re
+import shutil
+import tempfile
+import zipfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -7,6 +12,90 @@ from docx import Document
 from docx_parser.common import collect_document_lines, is_protocol_filename, normalize_text
 from fas_documents import is_fas_document_text
 from settings import FILES_DIR
+
+_EXTRACTED_ZIP_CACHE: dict[tuple[str, int, int], list[Path]] = {}
+_TEMP_EXTRACT_ROOTS: list[Path] = []
+
+
+def _cleanup_extracted_zips():
+    for root in _TEMP_EXTRACT_ROOTS:
+        shutil.rmtree(root, ignore_errors=True)
+    _TEMP_EXTRACT_ROOTS.clear()
+    _EXTRACTED_ZIP_CACHE.clear()
+
+
+atexit.register(_cleanup_extracted_zips)
+
+
+def _decode_zip_name(info: zipfile.ZipInfo) -> str:
+    raw = info.filename
+    if info.flag_bits & 0x800:
+        return raw
+    try:
+        raw_bytes = raw.encode("cp437")
+    except UnicodeEncodeError:
+        return raw
+    for encoding in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw
+
+
+def _iter_docx_files_including_zips(files_dir: Path) -> list[Path]:
+    """Return top-level .docx files plus .docx files extracted from .zip archives in files_dir."""
+    files_dir = Path(files_dir)
+    if not files_dir.exists():
+        return []
+
+    docx_files = [path for path in sorted(files_dir.glob("*.docx")) if is_docx_file(path)]
+
+    for zip_path in sorted(files_dir.glob("*.zip")):
+        if zip_path.name.startswith("~$") or zip_path.name.startswith("._"):
+            continue
+        try:
+            stat = zip_path.stat()
+        except OSError:
+            continue
+        cache_key = (str(zip_path.resolve()), stat.st_mtime_ns, stat.st_size)
+        cached = _EXTRACTED_ZIP_CACHE.get(cache_key)
+        if cached is not None and all(p.exists() for p in cached):
+            docx_files.extend(cached)
+            continue
+
+        extracted: list[Path] = []
+        extract_root = Path(tempfile.mkdtemp(prefix="eis_cli_zip_"))
+        _TEMP_EXTRACT_ROOTS.append(extract_root)
+        try:
+            with zipfile.ZipFile(zip_path, "r") as archive:
+                for info in archive.infolist():
+                    if info.is_dir():
+                        continue
+                    decoded = _decode_zip_name(info).replace("\\", "/")
+                    parts = [p for p in decoded.split("/") if p]
+                    if not parts or any(p == "__MACOSX" for p in parts):
+                        continue
+                    base_name = Path(parts[-1]).name
+                    candidate_name = Path(base_name)
+                    if not is_docx_file(candidate_name):
+                        continue
+                    target = extract_root / base_name
+                    if target.exists():
+                        digest = hashlib.sha1(decoded.encode("utf-8", errors="replace")).hexdigest()[:6]
+                        target = extract_root / f"{candidate_name.stem}_{digest}{candidate_name.suffix}"
+                    try:
+                        target.write_bytes(archive.read(info))
+                    except Exception:
+                        continue
+                    extracted.append(target)
+        except Exception:
+            extracted = []
+
+        _EXTRACTED_ZIP_CACHE[cache_key] = extracted
+        docx_files.extend(extracted)
+
+    return docx_files
 
 
 def is_protocol_file(path):
@@ -36,11 +125,51 @@ def document_contains_notice(path, notice_number):
     return notice_number in re.sub(r'\D', '', text)
 
 
+def _first_match_pos(text: str, markers: tuple[str, ...]) -> int | None:
+    positions = [text.find(marker) for marker in markers if marker in text]
+    return min(positions) if positions else None
+
+
+def _heading_document_kind(text_lower: str) -> str | None:
+    """Return 'contract' or 'protocol' if the opening heading clearly identifies the document type."""
+    heading = text_lower[:400]
+    contract_pos = _first_match_pos(
+        heading,
+        (
+            'государственный контракт',
+            'проект государственного контракта',
+            'контракт №',
+            'контракт n',
+        ),
+    )
+    protocol_pos = None
+    if 'протокол' in heading and (
+        'подведения итогов' in heading
+        or 'рассмотрения заявок' in heading
+        or 'запроса котировок' in heading
+        or 'электронного аукциона' in heading
+    ):
+        protocol_pos = heading.find('протокол')
+
+    if contract_pos is not None and protocol_pos is not None:
+        return 'contract' if contract_pos <= protocol_pos else 'protocol'
+    if contract_pos is not None:
+        return 'contract'
+    if protocol_pos is not None:
+        return 'protocol'
+    return None
+
+
 def is_protocol_document(path):
     if is_protocol_file(path):
         return True
 
     text = normalize_text(read_docx_text(str(path))).lower()[:3000]
+    heading_kind = _heading_document_kind(text)
+    if heading_kind == 'protocol':
+        return True
+    if heading_kind == 'contract':
+        return False
     return (
         'протокол' in text
         and (
@@ -63,6 +192,11 @@ def is_contract_document(path):
         return False
 
     text = normalize_text(read_docx_text(str(path))).lower()[:3000]
+    heading_kind = _heading_document_kind(text)
+    if heading_kind == 'protocol':
+        return False
+    if heading_kind == 'contract':
+        return True
     return (
         'государственный контракт' in text
         or 'контракт №' in text
@@ -79,8 +213,8 @@ def append_unique(paths, path):
 def find_documents_by_content(notice_number, files_dir, known_files):
     content_files = []
 
-    for path in files_dir.glob('*.docx'):
-        if not is_docx_file(path) or path in known_files:
+    for path in _iter_docx_files_including_zips(Path(files_dir)):
+        if path in known_files:
             continue
         if is_fas_document(path):
             continue
@@ -92,10 +226,11 @@ def find_documents_by_content(notice_number, files_dir, known_files):
 
 def find_document_files(notice_number, files_dir=FILES_DIR):
     files_dir = Path(files_dir)
+    all_docx = _iter_docx_files_including_zips(files_dir)
     matched_files = [
         path
-        for path in files_dir.glob(f'*{notice_number}*.docx')
-        if is_docx_file(path) and not is_fas_document(path)
+        for path in all_docx
+        if notice_number in path.name and not is_fas_document(path)
     ]
 
     protocol_files = [path for path in matched_files if is_protocol_file(path)]

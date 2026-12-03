@@ -111,6 +111,21 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def get_cli_exit_code(result):
+    """Return 0 when an Excel file was produced, or 1 on total failure (no output Excel)."""
+    if result is None:
+        return 1
+
+    if isinstance(result, Path):
+        return 0 if result.exists() else 1
+
+    output_excel = getattr(result, "output_excel_path", None)
+    if output_excel is not None:
+        return 0 if Path(output_excel).exists() else 1
+
+    return 1
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.mode:
@@ -127,4 +142,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    cli_result = main()
+    sys.exit(get_cli_exit_code(cli_result))

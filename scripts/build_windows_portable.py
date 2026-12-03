@@ -205,16 +205,32 @@ def install_requirements_to_target(
 
 def pack_zip(bundle_dir: Path, output_zip: Path) -> None:
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-    if output_zip.exists():
-        output_zip.unlink()
+    tmp_zip = output_zip.with_name(f".{output_zip.name}.tmp")
+    if tmp_zip.exists():
+        tmp_zip.unlink()
 
     base_parent = bundle_dir.parent
-    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for path in sorted(bundle_dir.rglob("*")):
-            if path.is_dir():
-                continue
-            arcname = path.relative_to(base_parent).as_posix()
-            archive.write(path, arcname=arcname)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for path in sorted(bundle_dir.rglob("*")):
+                if path.is_dir():
+                    continue
+                arcname = path.relative_to(base_parent).as_posix()
+                archive.write(path, arcname=arcname)
+
+        with zipfile.ZipFile(tmp_zip, "r") as check_archive:
+            corrupt_member = check_archive.testzip()
+            if corrupt_member is not None:
+                raise zipfile.BadZipFile(f"Повреждённый файл внутри архива: {corrupt_member}")
+
+        tmp_zip.replace(output_zip)
+    except Exception:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def build_portable_zip(
