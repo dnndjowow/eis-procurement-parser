@@ -935,6 +935,95 @@ class Review3RegressionTests(unittest.TestCase):
             self.assertEqual(root_main.get_cli_exit_code(c_partial), 3)
             self.assertEqual(root_main.get_cli_exit_code(c_err), 1)
 
+    # ---- Final 2 P1 checks from 44900f0 re-review ----
+
+    def test_final_p1_single_eis_card_verifies_match_conflict_and_missing(self):
+        card_18 = {
+            "eis": {
+                "Номер контракта": "18",
+                "Номер реестровой записи контракта": "11111",
+                "Поставщик": "ООО Чужой",
+                "URL страницы": "https://zakupki.gov.ru/card?reestrNumber=11111",
+            }
+        }
+        card_empty = {
+            "eis": {
+                "Номер контракта": None,
+                "Номер реестровой записи контракта": "Не найдено",
+                "Поставщик": "ООО Новый",
+                "URL страницы": "https://zakupki.gov.ru/card",
+            }
+        }
+
+        # 1. Explicit contradiction on single card -> raises ValueError
+        with (
+            mock.patch.object(contract_eis, "find_contract_urls_by_notice_number", return_value=["url_1"]),
+            mock.patch.object(contract_eis, "parse_eis_page", return_value=dict(card_18)),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                contract_eis.parse_eis_by_notice_number(
+                    "0873400003926000111",
+                    expected_contract_number="17",
+                    expected_registry_number="22222",
+                )
+        self.assertIn("расходятся", str(ctx.exception))
+
+        # 2. Exact match on single card -> succeeds
+        with (
+            mock.patch.object(contract_eis, "find_contract_urls_by_notice_number", return_value=["url_1"]),
+            mock.patch.object(contract_eis, "parse_eis_page", return_value=dict(card_18)),
+        ):
+            ok = contract_eis.parse_eis_by_notice_number(
+                "0873400003926000111",
+                expected_contract_number="18",
+                expected_registry_number="11111",
+            )
+        self.assertEqual(ok["eis"]["Номер контракта"], "18")
+
+        # 3. Missing expected identifiers OR missing card identifiers -> succeeds
+        with (
+            mock.patch.object(contract_eis, "find_contract_urls_by_notice_number", return_value=["url_1"]),
+            mock.patch.object(contract_eis, "parse_eis_page", return_value=dict(card_18)),
+        ):
+            ok_no_expected = contract_eis.parse_eis_by_notice_number("0873400003926000111")
+        self.assertEqual(ok_no_expected["eis"]["Номер контракта"], "18")
+
+        with (
+            mock.patch.object(contract_eis, "find_contract_urls_by_notice_number", return_value=["url_1"]),
+            mock.patch.object(contract_eis, "parse_eis_page", return_value=dict(card_empty)),
+        ):
+            ok_empty_card = contract_eis.parse_eis_by_notice_number(
+                "0873400003926000111",
+                expected_contract_number="17",
+                expected_registry_number="22222",
+            )
+        self.assertEqual(ok_empty_card["eis"]["Поставщик"], "ООО Новый")
+
+    def test_final_p1_cross_sheet_formula_preserves_lookup_sheet_row_after_filtering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "filtered.xlsx"
+            src_wb = Workbook()
+            pub = src_wb.active
+            pub.title = "2027 год"
+            pub["A1"], pub["B1"] = "Кол-во", "Сумма"
+            pub["A2"], pub["B2"] = 5, "=A2*'Тарифы'!B2"
+            pub["A3"], pub["B3"] = 10, "=A3*'Тарифы'!B3"
+
+            tariffs = src_wb.create_sheet("Тарифы")
+            tariffs["A1"], tariffs["B1"] = "Код", "Тариф"
+            tariffs["A2"], tariffs["B2"] = "T1", 7
+            tariffs["A3"], tariffs["B3"] = "T2", 12
+
+            out_wb = Workbook()
+            out_ws = public_sync.copy_selected_rows_sheet(pub, out_wb, "2027 год", [3])
+            out_wb.save(out_path)
+
+            reloaded = load_workbook(out_path, data_only=False)
+            self.assertEqual(reloaded["2027 год"]["A2"].value, 10)
+            self.assertEqual(reloaded["2027 год"]["B2"].value, "=A2*'Тарифы'!B3")
+            self.assertEqual(reloaded["Тарифы"]["B2"].value, 7)
+            self.assertEqual(reloaded["Тарифы"]["B3"].value, 12)
+
 
 if __name__ == "__main__":
     unittest.main()

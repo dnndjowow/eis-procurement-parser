@@ -5,6 +5,7 @@ import re
 
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
+from openpyxl.formula.tokenizer import Token, Tokenizer, TokenizerError
 from openpyxl.formula.translate import Translator
 from openpyxl.styles import PatternFill
 from openpyxl.utils import column_index_from_string, get_column_letter
@@ -72,15 +73,32 @@ def find_input_excel_file(input_dir=INPUT_DIR):
     return excel_files[0]
 
 
-def translate_row_formula(formula, column_letter, source_row, target_row):
+def _range_sheet_name(token):
+    if token.type == Token.OPERAND and token.subtype == Token.RANGE and "!" in token.value:
+        name, _, _ = token.value.rpartition("!")
+        return name[1:-1].replace("''", "'") if name.startswith("'") and name.endswith("'") else name
+    return None
+
+
+def translate_row_formula(formula, column_letter, source_row, target_row, sheet_name=None):
     if not isinstance(formula, str) or not formula.startswith("=") or source_row == target_row:
         return formula
 
     try:
-        return Translator(
-            formula,
-            origin=f"{column_letter}{source_row}",
-        ).translate_formula(f"{column_letter}{target_row}")
+        translator = Translator(formula, origin=f"{column_letter}{source_row}")
+        if sheet_name is None:
+            return translator.translate_formula(f"{column_letter}{target_row}")
+        # Only the publication row moves. Lookup sheets retain their original coordinates.
+        parts = ["="]
+        for token in translator.get_tokens():
+            referenced_sheet = _range_sheet_name(token)
+            value = token.value
+            if token.subtype == Token.RANGE and (
+                referenced_sheet is None or referenced_sheet.casefold() == sheet_name.casefold()
+            ):
+                value = Translator.translate_range(value, target_row - source_row, 0)
+            parts.append(value)
+        return "".join(parts)
     except Exception:
         return formula
 
@@ -119,18 +137,12 @@ def find_children_adult_total_columns(sheet, header_row=HEADER_ROW):
     return bold_columns
 
 
-EXTERNAL_SHEET_REF_PATTERN = re.compile(
-    r"(?:'([^']+)'|([A-Za-zА-Яа-яЁё0-9_]+))!"
-)
-
-
 def _extract_referenced_sheet_names(formula):
-    names = []
-    for quoted_name, plain_name in EXTERNAL_SHEET_REF_PATTERN.findall(formula):
-        sheet_name = (quoted_name or plain_name).strip()
-        if sheet_name and sheet_name not in names:
-            names.append(sheet_name)
-    return names
+    try:
+        tokens = Tokenizer(formula).items
+    except TokenizerError:
+        return []
+    return list(dict.fromkeys(name for token in tokens if (name := _range_sheet_name(token))))
 
 
 def _formula_references_missing_sheet(formula, available_sheets):
@@ -240,6 +252,7 @@ def copy_selected_rows_sheet(
                         get_column_letter(col_index),
                         source_row,
                         target_row,
+                        sheet_name=source_sheet.title,
                     )
 
             target_cell = target_sheet.cell(row=target_row, column=col_index, value=value)

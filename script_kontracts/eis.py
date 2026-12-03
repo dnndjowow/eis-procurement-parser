@@ -214,42 +214,36 @@ def parse_eis_by_notice_number(
     При нескольких карточках сверяет номер контракта / реестровой записи и фиксирует предупреждение при неоднозначности.
     """
     contract_urls = find_contract_urls_by_notice_number(notice_number, headers=headers)
-    if len(contract_urls) == 1:
-        return parse_eis_page(
-            contract_urls[0],
-            path_json=path_json,
-            headers=headers,
-            raise_on_error=raise_on_error,
-        )
-
     norm_expected_reg = re.sub(r"\D", "", str(expected_registry_number or ""))
-    if norm_expected_reg:
-        for url in contract_urls:
-            if norm_expected_reg in url:
-                return parse_eis_page(
-                    url,
-                    path_json=path_json,
-                    headers=headers,
-                    raise_on_error=raise_on_error,
-                )
-
     norm_expected_num = _normalize_compare_contract_num(expected_contract_number)
-    parsed_candidates = []
+    registry_list = []
     matched_candidates = []
     for url in contract_urls:
         candidate = parse_eis_page(
-            url,
-            path_json=None,
-            headers=headers,
-            raise_on_error=raise_on_error,
+            url, path_json=None, headers=headers, raise_on_error=raise_on_error,
         )
-        parsed_candidates.append(candidate)
         eis_block = candidate.get("eis", {})
-        cand_reg = re.sub(r"\D", "", str(eis_block.get("Номер реестровой записи контракта") or ""))
-        cand_num = _normalize_compare_contract_num(eis_block.get("Номер контракта"))
-        if norm_expected_reg and cand_reg == norm_expected_reg:
-            matched_candidates.append(candidate)
-        elif norm_expected_num and cand_num and cand_num == norm_expected_num:
+        raw_reg = eis_block.get("Номер реестровой записи контракта")
+        raw_num = eis_block.get("Номер контракта")
+        cand_reg = re.sub(r"\D", "", str(raw_reg or ""))
+        cand_num = _normalize_compare_contract_num(raw_num)
+        if cand_num == "ненайдено":
+            cand_num = ""
+        registry_list.append(str(raw_reg or raw_num or url))
+        comparisons = [
+            expected == actual
+            for expected, actual in ((norm_expected_reg, cand_reg), (norm_expected_num, cand_num))
+            if expected and actual
+        ]
+        if False in comparisons:
+            if len(contract_urls) == 1:
+                raise ValueError(
+                    f"реквизиты карточки ЕИС для извещения {notice_number} расходятся: "
+                    f"ожидались договор {expected_contract_number or '—'}, реестр {expected_registry_number or '—'}; "
+                    f"получены договор {raw_num or '—'}, реестр {raw_reg or '—'}"
+                )
+            continue
+        if comparisons or len(contract_urls) == 1:
             matched_candidates.append(candidate)
 
     if len(matched_candidates) == 1:
@@ -257,15 +251,6 @@ def parse_eis_by_notice_number(
         _save_json_file(path_json, chosen)
         return chosen
 
-    registry_list = [
-        str(
-            c.get("eis", {}).get("Номер реестровой записи контракта")
-            or c.get("eis", {}).get("Номер контракта")
-            or c.get("eis", {}).get("URL страницы")
-            or ""
-        )
-        for c in parsed_candidates
-    ]
     raise ValueError(
         f"в ЕИС найдено несколько карточек контракта ({len(contract_urls)}: {', '.join(registry_list)}); "
         "не удалось однозначно сопоставить с договором, автоматическое объединение остановлено"
