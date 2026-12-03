@@ -1,8 +1,7 @@
 @echo off
-chcp 65001 >nul
+pushd "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
-cd /d "%~dp0"
 
 if exist "python\python.exe" (
     "python\python.exe" -m web_app.server --host 0.0.0.0 --port 8000 --open
@@ -11,4 +10,5 @@ if exist "python\python.exe" (
 ) else (
     python -m web_app.server --host 0.0.0.0 --port 8000 --open
 )
-pause
+if errorlevel 1 pause
+popd

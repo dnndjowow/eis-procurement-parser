@@ -56,32 +56,46 @@ EXCLUDED_FILE_NAMES = {
 
 LOCAL_LAUNCHER_BAT = (
     "@echo off\r\n"
-    "chcp 65001 >nul\r\n"
-    "title Парсер ЕИС\r\n"
+    'pushd "%~dp0"\r\n'
+    'if not exist "python\\python.exe" (\r\n'
+    "    echo.\r\n"
+    "    echo [ERROR] File python\\python.exe not found in: %CD%\r\n"
+    "    echo Please EXTRACT the ZIP archive to a folder first - do not run from inside ZIP!\r\n"
+    "    echo.\r\n"
+    "    pause\r\n"
+    "    popd\r\n"
+    "    exit /b 1\r\n"
+    ")\r\n"
     'set "PYTHONUTF8=1"\r\n'
     'set "PYTHONIOENCODING=utf-8"\r\n'
-    'cd /d "%~dp0"\r\n'
-    '"%~dp0python\\python.exe" -m web_app.server --host 127.0.0.1 --port 8000 --open\r\n'
+    '"python\\python.exe" -m web_app.server --host 127.0.0.1 --port 8000 --open\r\n'
     "if errorlevel 1 (\r\n"
     "    echo.\r\n"
-    "    echo Произошла ошибка при запуске. Проверьте сообщение выше.\r\n"
     "    pause\r\n"
     ")\r\n"
+    "popd\r\n"
 )
 
 LAN_LAUNCHER_BAT = (
     "@echo off\r\n"
-    "chcp 65001 >nul\r\n"
-    "title Парсер ЕИС (доступ по локальной сети)\r\n"
+    'pushd "%~dp0"\r\n'
+    'if not exist "python\\python.exe" (\r\n'
+    "    echo.\r\n"
+    "    echo [ERROR] File python\\python.exe not found in: %CD%\r\n"
+    "    echo Please EXTRACT the ZIP archive to a folder first - do not run from inside ZIP!\r\n"
+    "    echo.\r\n"
+    "    pause\r\n"
+    "    popd\r\n"
+    "    exit /b 1\r\n"
+    ")\r\n"
     'set "PYTHONUTF8=1"\r\n'
     'set "PYTHONIOENCODING=utf-8"\r\n'
-    'cd /d "%~dp0"\r\n'
-    '"%~dp0python\\python.exe" -m web_app.server --host 0.0.0.0 --port 8000 --open\r\n'
+    '"python\\python.exe" -m web_app.server --host 0.0.0.0 --port 8000 --open\r\n'
     "if errorlevel 1 (\r\n"
     "    echo.\r\n"
-    "    echo Произошла ошибка при запуске. Проверьте сообщение выше.\r\n"
     "    pause\r\n"
     ")\r\n"
+    "popd\r\n"
 )
 
 README_TXT = (
@@ -162,8 +176,9 @@ def copy_project_tree(source_root: Path, bundle_dir: Path) -> None:
 
 
 def write_launchers(bundle_dir: Path) -> None:
-    (bundle_dir / "Запуск.bat").write_bytes(LOCAL_LAUNCHER_BAT.encode("utf-8"))
-    (bundle_dir / "Запуск_для_сети.bat").write_bytes(LAN_LAUNCHER_BAT.encode("utf-8"))
+    (bundle_dir / "Start.bat").write_bytes(LOCAL_LAUNCHER_BAT.encode("ascii"))
+    (bundle_dir / "Запуск.bat").write_bytes(LOCAL_LAUNCHER_BAT.encode("ascii"))
+    (bundle_dir / "Запуск_для_сети.bat").write_bytes(LAN_LAUNCHER_BAT.encode("ascii"))
     (bundle_dir / "ИНСТРУКЦИЯ.txt").write_bytes(README_TXT.encode("utf-8"))
 
 
